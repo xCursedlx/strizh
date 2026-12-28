@@ -96,6 +96,139 @@ fn selection_width(width: f32, badge: f32, size: f32, buttons: &mut [f32], mode:
     (body + if with_size { size } else { 0. }, compact, with_size, overflow)
 }
 
+fn search_badge(mode: Interface, count: usize, pending: bool, running: bool, truncated: bool) -> String {
+    if pending {
+        return "Enter".into();
+    }
+    let suffix = if truncated {
+        "+"
+    } else if running {
+        "…"
+    } else {
+        ""
+    };
+    let count = fs_model::format_count(count);
+    match mode {
+        Interface::Fluent => format!("Найдено {count}{suffix}"),
+        Interface::Pro => format!("Σ {count}{suffix}"),
+        _ => format!("{count}{suffix}"),
+    }
+}
+
+fn job_percent(pr: &crate::ops::Progress) -> Option<u32> {
+    if pr.total_bytes == 0 && pr.total_files == 0 {
+        return None;
+    }
+    let pct = (pr.fraction().clamp(0., 1.) * 100.).floor() as u32;
+    Some(if pr.done_bytes < pr.total_bytes || pr.done_files < pr.total_files { pct.min(99) } else { pct })
+}
+
+fn draw_job(ui: &mut Ui, pal: &Palette, j: &crate::app::Job, thickness: f32, actions: &mut Vec<Action>) {
+    let ctx = ui.ctx().clone();
+    let pr = j
+        .progress
+        .lock()
+        .map(|p| crate::ops::Progress {
+            total_bytes: p.total_bytes,
+            done_bytes: p.done_bytes,
+            total_files: p.total_files,
+            done_files: p.done_files,
+            paused: p.paused,
+            current: p.current.clone(),
+            ask: p.ask.clone(),
+            ..Default::default()
+        })
+        .unwrap_or_default();
+    let tint = if pr.ask.is_some() {
+        pal.danger
+    } else if pr.paused {
+        pal.text_dim
+    } else {
+        pal.accent
+    };
+    let percent = job_percent(&pr);
+    let pro = pal.interface == Interface::Pro;
+    let minimal = pal.interface == Interface::Minimal;
+    let transfer = matches!(j.kind, crate::app::JobKind::Copy | crate::app::JobKind::Move);
+    ui.horizontal(|ui| {
+        if let Some(pct) = percent {
+            ui.label(RichText::new(format!("{pct}%")).font(semibold(13.)).color(tint));
+        }
+        let label_width = (ui.available_width() - 68.).max(1.);
+        ui.allocate_ui_with_layout(vec2(label_width, 22.), egui::Layout::left_to_right(Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(&j.label).font(semibold(13.0))).truncate()).on_hover_text(&j.label);
+        });
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+            ui.painter().rect_filled(r, rad(5), hover_fill(ui, resp.id, resp.hovered(), pal));
+            paint_glyph(ui.painter(), r.center(), glyph::CLOSE, 9.0, pal.text_dim);
+            if resp.on_hover_text("Отменить").say(Wt::Button, format!("Отменить: {}", j.label)).clicked() {
+                actions.push(Action::CancelJob(j.id));
+            }
+            if pr.total_bytes > 0 {
+                let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                ui.painter().rect_filled(r, rad(5), hover_fill(ui, resp.id, resp.hovered(), pal));
+                let c = r.center();
+                if pr.paused {
+                    let pts = vec![c + vec2(-3.0, -4.5), c + vec2(4.5, 0.0), c + vec2(-3.0, 4.5)];
+                    ui.painter().add(Shape::convex_polygon(pts, pal.accent, Stroke::NONE));
+                } else {
+                    for x in [-2.5, 2.5] {
+                        ui.painter().rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(2.4, 9.0)), 1.0, pal.text_dim);
+                    }
+                }
+                let tip = if pr.paused { "Продолжить" } else { "Пауза" };
+                if resp.on_hover_text(tip).say(Wt::Button, format!("{tip}: {}", j.label)).clicked() {
+                    actions.push(Action::PauseJob(j.id));
+                }
+            }
+        });
+    });
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), thickness), Sense::hover());
+    ui.painter().rect_filled(bar, rad(2), pal.divider);
+    let f = anim::value(&ctx, Id::new(("job-p", j.id)), pr.fraction().clamp(0.0, if percent == Some(99) { 0.99 } else { 1.0 }), 0.25);
+    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f, bar.height())), rad(2), tint);
+    let detail = if pr.total_bytes > 0 {
+        let speed = j.meter.borrow_mut().tick(pr.done_bytes, pr.paused, Instant::now());
+        let pace = match speed {
+            _ if pr.ask.is_some() => " · ждёт ответа".to_string(),
+            _ if pr.paused => " · пауза".to_string(),
+            Some(v) => {
+                let left = crate::app::time_left(pr.total_bytes.saturating_sub(pr.done_bytes), v);
+                format!(" · {}/с · {left}", format_size(v as u64))
+            }
+            None => String::new(),
+        };
+        format!("{} из {}{pace}", format_size(pr.done_bytes), format_size(pr.total_bytes))
+    } else {
+        if pr.ask.is_some() {
+            "Ожидается ответ".to_string()
+        } else if pr.paused {
+            "Пауза".to_string()
+        } else if pr.total_files > 0 {
+            format!("Файлы: {} из {}", pr.done_files, pr.total_files)
+        } else if pr.current.is_empty() {
+            "Подготовка…".to_string()
+        } else {
+            pr.current.clone()
+        }
+    };
+    ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(pal.text_dim)).truncate()).on_hover_text(&detail);
+    if pro && transfer {
+        if pr.total_files > 0 && pr.total_bytes > 0 {
+            ui.label(RichText::new(format!("Файлы: {} / {}", pr.done_files, pr.total_files)).monospace().size(12.).color(pal.text_dim));
+        }
+        if !j.dest.as_os_str().is_empty() {
+            let dest = format!("→ {}", j.dest.display());
+            ui.add(egui::Label::new(RichText::new(&dest).size(12.).color(pal.text_dim)).truncate()).on_hover_text(&dest);
+        }
+    }
+    if (pr.total_bytes > 0 || pr.total_files > 0) && !pr.current.is_empty() && !minimal {
+        ui.add(egui::Label::new(RichText::new(&pr.current).size(12.0).color(pal.text_faint)).truncate()).on_hover_text(&pr.current);
+    }
+    ui.add_space(if minimal { 2. } else { 6. });
+}
+
 fn status_summary(mode: Interface, total: usize, selected: usize, bytes: u64, details: &str) -> String {
     if selected == 0 {
         return if mode == Interface::Minimal {
@@ -1464,16 +1597,85 @@ impl App {
         let enabled = !self.tab().is_home();
         // В архиве и корзине поиска вглубь нет, но отобрать по имени можно.
         let deep = self.tab().is_folder() || self.tab().search.is_some();
+        let t = self.tab();
+        let can_run = (deep || !enabled) && (!t.filter.trim().is_empty() || t.want.narrows());
+        let search = t.search.as_ref();
+        let pending = (!enabled && has_text) || search.is_some_and(|s| s.query != t.filter.trim());
+        let running = search.is_some_and(|s| !s.done);
+        let scope = if !enabled || t.path.as_os_str().is_empty() {
+            "Искать на всех дисках"
+        } else if t.want.inside {
+            "Искать в подпапках и содержимом файлов"
+        } else {
+            "Искать во вложенных папках"
+        };
+        let icon = Rect::from_center_size(pos2(rect.left() + 18., rect.center().y), vec2(28., 26.));
+        if can_run {
+            let start = ui.interact(icon, id.with("start"), Sense::click()).say(Wt::Button, scope);
+            ui.painter().rect_filled(icon, rad(6), hover_fill(ui, start.id, start.hovered(), &pal));
+            if start.on_hover_text(format!("{scope} (Enter)")).clicked() {
+                actions.push(Action::StartSearch);
+            }
+        }
         paint_glyph(
             ui.painter(),
             pos2(rect.left() + 18.0, rect.center().y),
             glyph::SEARCH,
             14.0,
-            if focused { pal.accent } else { pal.text_dim },
+            if focused || can_run { pal.accent } else { pal.text_dim },
         );
-        let right_pad = if has_text { 36.0 } else { 62.0 };
+        let minimal = pal.interface == Interface::Minimal;
+        let mut right_pad = if has_text {
+            36.
+        } else if minimal {
+            10.
+        } else {
+            62.
+        };
+        if has_text && pal.interface != Interface::Personal && rect.width() >= 198. && (!pending || can_run) {
+            let label = search_badge(pal.interface, t.view.len(), pending, running, search.is_some_and(|s| s.truncated));
+            let max_w = (rect.width() - 164.).clamp(32., 108.);
+            let label = if !pending && pal.interface == Interface::Fluent && max_w < 94. {
+                search_badge(Interface::Minimal, t.view.len(), false, running, search.is_some_and(|s| s.truncated))
+            } else {
+                label
+            };
+            let galley = elided(ui.painter(), &label, FontId::proportional(11.5), pal.accent, max_w);
+            let bw = galley.size().x + 12.;
+            let badge = Rect::from_center_size(pos2(rect.right() - 36. - bw / 2., rect.center().y), vec2(bw, 21.));
+            if !minimal {
+                ui.painter().rect_filled(badge, rad(6), pal.selection);
+            }
+            ui.painter().galley(badge.center() - galley.size() / 2., galley, pal.accent);
+            let tip = if pending {
+                scope.to_owned()
+            } else if let Some(state) = search {
+                format!("Найдено {} · проверено папок {}", t.view.len(), state.scanned)
+            } else {
+                format!("В текущей папке показано {}", t.view.len())
+            };
+            let resp = ui.interact(badge, id.with("hits"), if pending { Sense::click() } else { Sense::hover() });
+            if pending {
+                if resp.say(Wt::Button, scope).on_hover_text(tip).clicked() {
+                    actions.push(Action::StartSearch);
+                }
+            } else {
+                resp.on_hover_text(tip);
+            }
+            right_pad += bw + 3.;
+        }
         let text_rect = Rect::from_min_max(rect.min + vec2(34.0, 0.0), rect.max - vec2(right_pad, 0.0));
-        let hint = if deep {
+        let hint = if minimal {
+            if !enabled {
+                "Все диски".to_owned()
+            } else if deep {
+                "Поиск".to_owned()
+            } else {
+                "Фильтр".to_owned()
+            }
+        } else if pal.interface == Interface::Pro && deep && t.want.inside {
+            "Имя и содержимое".to_owned()
+        } else if deep {
             format!("Поиск в «{title}»")
         } else if enabled {
             format!("Отобрать в «{title}»")
@@ -1481,7 +1683,7 @@ impl App {
             "Поиск на всех дисках".to_string()
         };
         let t = self.tab_mut();
-        let name = hint.clone();
+        let name = if minimal { format!("{} · {}", hint, title) } else { hint.clone() };
         let resp = ui
             .add_enabled_ui(true, |ui| {
                 ui.put(
@@ -1518,7 +1720,7 @@ impl App {
             if cresp.clicked() {
                 actions.push(Action::ClearSearch);
             }
-        } else {
+        } else if !minimal {
             let kr = Rect::from_center_size(pos2(rect.right() - 32.0, rect.center().y), vec2(46.0, 20.0));
             let key = crate::keys::label("Ctrl+F").replace('+', " ");
             ui.painter().with_clip_rect(kr).rect_stroke(kr, rad(5), Stroke::new(1.0, pal.border), StrokeKind::Inside);
@@ -4326,70 +4528,28 @@ impl App {
         let pick_keys = self.picker_keys(ctx);
 
         if !self.jobs.is_empty() {
+            let (width, pad, thickness) = match pal.interface {
+                Interface::Fluent => (376_f32, 16, 8.),
+                Interface::Minimal => (304., 9, 3.),
+                Interface::Pro => (410., 12, 5.),
+                _ => (340., 14, 4.),
+            };
             ctx.request_repaint_after(Duration::from_millis(100));
             Area::new(Id::new("jobs")).order(Order::Foreground).anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -42.0)).show(ctx, |ui| {
-                Frame::popup(&ctx.global_style()).fill(pal.menu).corner_radius(rad(12)).inner_margin(Margin::same(14)).show(ui, |ui| {
-                    ui.set_width(340.0);
-                    for j in &self.jobs {
-                        let pr = j.progress.lock().map(|p| p.clone()).unwrap_or_default();
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Label::new(RichText::new(&j.label).font(semibold(13.0))).truncate());
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-                                ui.painter().rect_filled(r, rad(5), hover_fill(ui, resp.id, resp.hovered(), &pal));
-                                paint_glyph(ui.painter(), r.center(), glyph::CLOSE, 9.0, pal.text_dim);
-                                if resp.on_hover_text("Отменить").say(Wt::Button, format!("Отменить: {}", j.label)).clicked()
-                                {
-                                    actions.push(Action::CancelJob(j.id));
+                Frame::popup(&ctx.global_style()).fill(pal.menu).corner_radius(rad(12)).inner_margin(Margin::same(pad)).show(ui, |ui| {
+                    ui.set_width(width.min((screen.width() - 70.).max(180.)));
+                    ScrollArea::vertical()
+                        .id_salt("running-jobs")
+                        .auto_shrink([false, true])
+                        .max_height((screen.height() - 140.).max(100.))
+                        .show(ui, |ui| {
+                            for (index, j) in self.jobs.iter().enumerate() {
+                                if index > 0 {
+                                    ui.separator();
                                 }
-                                if pr.total_bytes > 0 {
-                                    let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-                                    ui.painter().rect_filled(r, rad(5), hover_fill(ui, resp.id, resp.hovered(), &pal));
-                                    let c = r.center();
-                                    if pr.paused {
-                                        let pts = vec![c + vec2(-3.0, -4.5), c + vec2(4.5, 0.0), c + vec2(-3.0, 4.5)];
-                                        ui.painter().add(Shape::convex_polygon(pts, pal.accent, Stroke::NONE));
-                                    } else {
-                                        for x in [-2.5, 2.5] {
-                                            ui.painter().rect_filled(
-                                                Rect::from_center_size(c + vec2(x, 0.0), vec2(2.4, 9.0)),
-                                                1.0,
-                                                pal.text_dim,
-                                            );
-                                        }
-                                    }
-                                    let tip = if pr.paused { "Продолжить" } else { "Пауза" };
-                                    if resp.on_hover_text(tip).say(Wt::Button, format!("{tip}: {}", j.label)).clicked() {
-                                        actions.push(Action::PauseJob(j.id));
-                                    }
-                                }
-                            });
+                                ui.push_id(j.id, |ui| draw_job(ui, &pal, j, thickness, actions));
+                            }
                         });
-                        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
-                        ui.painter().rect_filled(bar, rad(2), pal.divider);
-                        let f = anim::value(ctx, Id::new(("job-p", j.id)), pr.fraction().clamp(0.0, 1.0), 0.25);
-                        ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f, bar.height())), rad(2), pal.accent);
-                        let detail = if pr.total_bytes > 0 {
-                            let speed = j.meter.borrow_mut().tick(pr.done_bytes, pr.paused, Instant::now());
-                            let pace = match speed {
-                                _ if pr.ask.is_some() => " · ждёт ответа".to_string(),
-                                _ if pr.paused => " · пауза".to_string(),
-                                Some(v) => {
-                                    let left = crate::app::time_left(pr.total_bytes.saturating_sub(pr.done_bytes), v);
-                                    format!(" · {}/с · {left}", format_size(v as u64))
-                                }
-                                None => String::new(),
-                            };
-                            format!("{} из {}{pace}", format_size(pr.done_bytes), format_size(pr.total_bytes))
-                        } else {
-                            if pr.current.is_empty() { "Подготовка…".to_string() } else { pr.current.clone() }
-                        };
-                        ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(pal.text_dim)).truncate());
-                        if pr.total_bytes > 0 && !pr.current.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&pr.current).size(12.0).color(pal.text_faint)).truncate());
-                        }
-                        ui.add_space(6.0);
-                    }
                 });
             });
         }
@@ -4407,7 +4567,13 @@ impl App {
             // Не перекрываем плашку действий с выделенными файлами.
             let bar_up =
                 self.settings.look.shown("bar") && !self.tab().is_home() && !self.tab().selected.is_empty() && self.rename.is_none();
-            let base = -46.0 - 68.0 * anim::flag(ctx, Id::new("toast-lift"), bar_up, 0.18);
+            let (toast_pad, step, font_size) = match pal.interface {
+                Interface::Fluent => (Margin::symmetric(16, 11), 58., 14.),
+                Interface::Minimal => (Margin::symmetric(9, 5), 42., 12.),
+                Interface::Pro => (Margin::symmetric(12, 8), 50., 13.),
+                _ => (Margin::symmetric(14, 9), 52., 13.),
+            };
+            let mut base = -46.0 - (pal.interface.files().selection + 20.) * anim::flag(ctx, Id::new("toast-lift"), bar_up, 0.18);
             // По центру списка, на одной оси с плашкой действий.
             let cx = ctx.data(|d| d.get_temp::<f32>(Id::new("content-cx"))).filter(|_| bar_up).unwrap_or(screen.center().x);
             // Полку с её кнопками тоже не закрываем.
@@ -4416,30 +4582,65 @@ impl App {
                 .filter_map(|i| ctx.memory(|m| m.area_rect(Id::new(("toast", toasts[i].2)))))
                 .fold(150.0f32, |a, r| a.max(r.width() / 2.0));
             let cx = shelf.map_or(cx, |r| cx.max(r + half + 12.0).min((screen.right() - half - 12.0).max(cx)));
-            let dx = anim::value(ctx, Id::new("toast-x"), cx - screen.center().x, 0.18);
+            let mut center = cx;
+            let mut available = screen.width();
+            if !self.jobs.is_empty()
+                && let Some(jobs) = ctx.memory(|m| m.area_rect(Id::new("jobs")))
+            {
+                let left = jobs.left() - screen.left() - 12.;
+                if left >= 280. {
+                    available = left;
+                    center = screen.left() + left / 2.;
+                } else if jobs.top() - screen.top() > step * toasts.len() as f32 + 18. {
+                    base = base.min(jobs.top() - screen.bottom() - 8.);
+                }
+            }
+            let dx = anim::value(ctx, Id::new("toast-x"), center - screen.center().x, 0.18);
             for (i, (text, is_error, created, until, undo)) in toasts.iter().enumerate() {
                 let k_in = anim::progress(*created, 0.0, 180.0);
                 let left = until.saturating_duration_since(now).as_secs_f32();
                 let k_out = if anim::reduced() { 1.0 } else { (left / 0.25).clamp(0.0, 1.0) };
                 let k = k_in * k_out;
-                let offset = (toasts.len() - 1 - i) as f32 * 52.0;
+                let offset = (toasts.len() - 1 - i) as f32 * step;
                 Area::new(Id::new(("toast", *created)))
                     .order(Order::Foreground)
                     .anchor(Align2::CENTER_BOTTOM, vec2(dx, base - offset + (1.0 - k) * 16.0))
-                    .interactable(undo.is_some())
+                    .interactable(true)
                     .show(ctx, |ui| {
                         ui.set_opacity(k);
-                        Frame::popup(&ctx.global_style())
+                        let notice = Frame::popup(&ctx.global_style())
                             .fill(pal.menu)
                             .corner_radius(rad(10))
-                            .inner_margin(Margin::symmetric(14, 9))
+                            .stroke(Stroke::new(
+                                1.,
+                                if *is_error {
+                                    pal.danger
+                                } else if pal.interface == Interface::Pro {
+                                    pal.success
+                                } else {
+                                    pal.border
+                                },
+                            ))
+                            .inner_margin(toast_pad)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let (g, c) = if *is_error { (glyph::WARNING, pal.danger) } else { (glyph::CHECK, pal.success) };
-                                    ui.label(icons::icon(g, 14.0).color(c));
-                                    let l = ui.add(egui::Label::new(RichText::new(text).size(13.0)).wrap_mode(egui::TextWrapMode::Extend));
+                                    if pal.interface == Interface::Fluent {
+                                        let (r, _) = ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
+                                        ui.painter().circle_filled(r.center(), 12., mix(pal.menu, c, 0.18));
+                                        paint_glyph(ui.painter(), r.center(), g, 13., c);
+                                    } else {
+                                        ui.label(icons::icon(g, 14.0).color(c));
+                                    }
+                                    let max_text = (available - if undo.is_some() { 180. } else { 90. }).clamp(64., 540.);
+                                    let font = FontId::proportional(font_size);
+                                    let shown = elided(ui.painter(), text, font, pal.text, max_text);
+                                    let l = ui.add(egui::Label::new(shown)).on_hover_text(text);
                                     // Диктор прочтёт сообщение сам, как только оно появится.
-                                    ctx.accesskit_node_builder(l.id, |n| n.set_live(egui::accesskit::Live::Polite));
+                                    ctx.accesskit_node_builder(l.id, |n| {
+                                        n.set_label(text.clone());
+                                        n.set_live(egui::accesskit::Live::Polite);
+                                    });
                                     if let Some(id) = undo {
                                         ui.add_space(8.0);
                                         if ui
@@ -4450,7 +4651,23 @@ impl App {
                                         }
                                     }
                                 });
-                            });
+                            })
+                            .response;
+                        if ui.rect_contains_pointer(notice.rect)
+                            && let Some(t) = self.toasts.iter_mut().find(|t| t.created == *created)
+                        {
+                            t.until = t.until.max(now + Duration::from_secs(2));
+                        }
+                        if undo.is_some() && pal.interface == Interface::Pro && !anim::reduced() {
+                            let duration = until.saturating_duration_since(*created).as_secs_f32().max(0.1);
+                            let w = (notice.rect.width() - 16.).max(0.) * (left / duration).clamp(0., 1.);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(notice.rect.left_bottom() + vec2(8., -3.), vec2(w, 2.)),
+                                rad(1),
+                                pal.accent,
+                            );
+                            ctx.request_repaint_after(Duration::from_millis(80));
+                        }
                     });
             }
         }
@@ -4463,13 +4680,23 @@ impl App {
                 plural(n, "элемент", "элемента", "элементов")
             };
             let modal = egui::Modal::new(Id::new("confirm-delete"))
-                .frame(Frame::popup(&ctx.global_style()).fill(pal.menu).corner_radius(rad(12)).inner_margin(Margin::same(24)))
+                .frame(Frame::popup(&ctx.global_style()).fill(pal.menu).corner_radius(rad(12)).inner_margin(Margin::same(
+                    match pal.interface {
+                        Interface::Minimal => 14,
+                        Interface::Pro => 18,
+                        _ => 24,
+                    },
+                )))
                 .show(ctx, |ui| {
                     let all = *in_bin == Some(true);
                     let title = if all { "Очистить корзину?" } else { "Удалить навсегда?" };
                     reach::dialog_root(ui, &format!("{title} {what}"), |ui| {
-                        ui.set_width(420.0);
-                        ui.label(RichText::new(if all { "Очистить корзину?" } else { "Удалить навсегда?" }).font(semibold(20.0)));
+                        ui.set_width(420.0_f32.min((screen.width() - 80.).max(180.)));
+                        ui.label(RichText::new(title).color(pal.danger).font(semibold(if pal.interface == Interface::Minimal {
+                            17.
+                        } else {
+                            20.
+                        })));
                         ui.add_space(8.0);
                         let verb = if n == 1 { "будет удалён" } else { "будут удалены" };
                         let why = if *no_bin { "На этом диске нет корзины. " } else { "" };
@@ -5373,6 +5600,133 @@ mod pane_tests {
                 }
             }
         }
+        check_operation_panels(&ctx, &mut app, dir.path());
+    }
+
+    #[cfg(debug_assertions)]
+    fn check_operation_panels(ctx: &egui::Context, app: &mut App, dir: &Path) {
+        use crate::app::{Dialog, DialogKind, Job, JobKind, Journal, JournalFilter, JournalTab};
+        use crate::history::ActKind;
+        use crate::ops::{Policy, Progress, TransferKind};
+        app.settings.history.push(ActKind::Copy, "Copy sample", None);
+        app.settings.history.push(ActKind::Move, "Move sample", None);
+        app.tab_mut().selected.clear();
+        app.tab_mut().filter = "Example".into();
+        let file = dir.join("Example-0.txt");
+        let frame = |app: &mut App| {
+            let mut labels = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let mut actions = vec![];
+                    app.search_box(ui, Rect::from_min_size(pos2(0., 0.), vec2(320., 36.)), &mut actions);
+                    app.overlays(ctx, &mut actions);
+                    assert!(actions.is_empty());
+                });
+                out.textures_delta.clear();
+                labels = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            labels
+        };
+        for mode in Interface::MODES {
+            app.settings.look = mode.initial();
+            for dark in [true, false] {
+                app.pal = Palette::build(dark, &app.settings.look, None);
+                app.toast("Toast sample", false);
+                app.jobs.push(Job {
+                    id: 42,
+                    kind: JobKind::Move,
+                    label: "Move sample ".repeat(20),
+                    dest: dir.to_path_buf(),
+                    progress: Arc::new(std::sync::Mutex::new(Progress {
+                        total_bytes: 400,
+                        done_bytes: 100,
+                        total_files: 4,
+                        done_files: 1,
+                        paused: true,
+                        current: "Example-0.txt".into(),
+                        ..Default::default()
+                    })),
+                    cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    from_cut: false,
+                    clip_seq: 0,
+                    meter: Default::default(),
+                    policy: Policy::KeepBoth,
+                });
+                let labels = frame(app);
+                for expected in ["25%".to_string(), "Toast sample".into(), search_badge(mode, 8, false, false, false)] {
+                    assert!(labels.contains(&expected), "{mode:?} {expected} {labels:?}");
+                }
+                assert!(labels.iter().any(|s| s.contains("пауза")), "{labels:?}");
+                assert_eq!(labels.contains(&"Файлы: 1 / 4".to_owned()), mode == Interface::Pro);
+                app.jobs.clear();
+                app.toasts.clear();
+                app.journal = Some(Journal {
+                    tab: JournalTab::Actions,
+                    filter: JournalFilter::Copies,
+                    query: "sample".into(),
+                    opened: Instant::now(),
+                    focus: false,
+                });
+                let labels = frame(app);
+                assert!(labels.contains(&"Copy sample".to_owned()) && !labels.contains(&"Move sample".to_owned()), "{labels:?}");
+                app.journal = None;
+                app.dialog = Some(Dialog {
+                    kind: DialogKind::Conflict {
+                        sources: vec![file.clone()],
+                        dest: dir.to_path_buf(),
+                        kind: TransferKind::Copy,
+                        from_cut: false,
+                        conflicts: vec![(file.clone(), file.clone())],
+                    },
+                    opened: Instant::now(),
+                    focus: false,
+                });
+                let labels = frame(app);
+                for expected in ["Сохранить оба", "Заменить", "Пропустить"] {
+                    assert!(labels.iter().any(|l| l == expected), "{labels:?}");
+                }
+                assert!(!labels.iter().any(|l| l.contains("свежее")));
+                app.dialog = None;
+            }
+        }
+    }
+
+    #[test]
+    fn operation_filters_and_search_states() {
+        use crate::app::JournalFilter::*;
+        use crate::history::ActKind;
+        assert!(All.accepts(ActKind::Trash, false));
+        assert!(Copies.accepts(ActKind::Copy, false));
+        assert!(!Moves.accepts(ActKind::Copy, true));
+        assert!(Moves.accepts(ActKind::Move, false));
+        assert!(!Undoable.accepts(ActKind::Move, false));
+        assert!(Undoable.accepts(ActKind::Rename, true));
+        for mode in Interface::MODES {
+            assert_eq!(search_badge(mode, 99, true, true, false), "Enter");
+            assert!(search_badge(mode, 7, false, true, false).ends_with("7…"));
+            assert!(search_badge(mode, 7, false, false, true).ends_with("7+"));
+        }
+    }
+
+    #[test]
+    fn copy_percent_waits_for_remaining_files() {
+        let mut pr = crate::ops::Progress::default();
+        assert_eq!(job_percent(&pr), None);
+        pr.total_files = 2;
+        pr.done_files = 1;
+        assert_eq!(job_percent(&pr), Some(50));
+        pr.total_bytes = 123;
+        pr.done_bytes = 123;
+        assert_eq!(job_percent(&pr), Some(99));
+        pr.done_files = 2;
+        assert_eq!(job_percent(&pr), Some(100));
     }
 
     #[test]

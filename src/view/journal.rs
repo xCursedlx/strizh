@@ -2,11 +2,8 @@
 
 use super::dialogs::{field, window};
 use super::*;
-use crate::app::JournalTab;
+use crate::app::{JournalFilter, JournalTab};
 use crate::history::{Recent, day_title};
-
-const ROW: f32 = 46.0;
-const DAY: f32 = 34.0;
 
 enum Line {
     Day(String),
@@ -20,10 +17,15 @@ impl App {
         let pal = self.pal;
         let now = history::now_secs();
         let mut close = false;
-        let w = 820.0f32;
-        let h = (ctx.content_rect().height() - 330.0).clamp(220.0, 560.0);
+        let (w, row, day_h) = match pal.interface {
+            Interface::Minimal => (740., 34., 26.),
+            Interface::Fluent => (860., 52., 36.),
+            Interface::Pro => (900., 44., 30.),
+            _ => (820., 46., 34.),
+        };
+        let h = (ctx.content_rect().height() - 342.0).clamp(130.0, 560.0);
         let (closed, outside) = window(ctx, &pal, "journal", j.opened, w, "История", |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (t, label) in [(JournalTab::Folders, "Папки"), (JournalTab::Files, "Файлы"), (JournalTab::Actions, "Действия")]
                 {
@@ -32,11 +34,13 @@ impl App {
                     }
                 }
                 ui.add_space(8.0);
-                let fw = (ui.available_width() - 150.0).max(120.0);
+                let fw = (ui.available_width() - 166.0).max(120.0);
                 field(ui, &pal, "journal-q", &mut j.query, "Найти в истории", fw, &mut j.focus);
                 ui.add_space(8.0);
-                let b = text_button(ui, &pal, Some(glyph::DELETE), "Очистить", true, false);
+                let b = text_button(ui, &pal, Some(glyph::DELETE), "Очистить", true, false)
+                    .on_hover_text("Очистить все разделы истории за выбранный период. Записи с доступной отменой сохранятся.");
                 dropdown(ui, &b, &pal, |ui| {
+                    menu_note(ui, &pal, "Все разделы истории");
                     let day = now - 86_400;
                     for (label, from) in [("За последний час", now - 3600), ("За сутки", day), ("За неделю", now - 7 * 86_400), ("Всё", 0)]
                     {
@@ -46,7 +50,21 @@ impl App {
                     }
                 });
             });
-            ui.add_space(12.0);
+            if j.tab == JournalTab::Actions {
+                ui.horizontal_wrapped(|ui| {
+                    for (f, name) in [
+                        (JournalFilter::All, "Все"),
+                        (JournalFilter::Copies, "Копирование"),
+                        (JournalFilter::Moves, "Перемещение"),
+                        (JournalFilter::Undoable, "Можно отменить"),
+                    ] {
+                        if segment(ui, &pal, name, j.filter == f) {
+                            j.filter = f;
+                        }
+                    }
+                });
+            }
+            ui.add_space(6.);
             let q = j.query.trim().to_lowercase();
             let empty = Vec::new();
             let list: &Vec<Recent> = match j.tab {
@@ -70,17 +88,21 @@ impl App {
             };
             if j.tab == JournalTab::Actions {
                 for (i, a) in acts.iter().enumerate() {
-                    push(i, a.at, q.is_empty() || a.text.to_lowercase().contains(&q));
+                    push(i, a.at, j.filter.accepts(a.kind, a.undo.is_some()) && (q.is_empty() || a.text.to_lowercase().contains(&q)));
                 }
             } else {
                 for (i, r) in list.iter().enumerate() {
                     push(i, r.at, q.is_empty() || r.path.to_string_lossy().to_lowercase().contains(&q));
                 }
             }
+            let count = lines.iter().filter(|l| matches!(l, Line::Item(_))).count();
+            if pal.interface == Interface::Pro || !q.is_empty() || (j.tab == JournalTab::Actions && j.filter != JournalFilter::All) {
+                ui.label(RichText::new(format!("Показано {}", plural(count, "запись", "записи", "записей"))).size(12.).color(pal.text_dim));
+            }
             let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
             ui.painter().rect(area, rad(10), pal.content, Stroke::new(1.0, pal.card_border), StrokeKind::Inside);
             if lines.is_empty() {
-                let t = if !q.is_empty() {
+                let t = if !q.is_empty() || (j.tab == JournalTab::Actions && j.filter != JournalFilter::All) {
                     "Ничего не найдено"
                 } else if self.settings.keep_history {
                     "Пока пусто"
@@ -90,39 +112,42 @@ impl App {
                 ui.painter().text(area.center(), Align2::CENTER_CENTER, t, FontId::proportional(14.0), pal.text_faint);
                 return;
             }
-            let lh = |l: &Line| if matches!(l, Line::Day(_)) { DAY } else { ROW };
+            let lh = |l: &Line| if matches!(l, Line::Day(_)) { day_h } else { row };
             let total: f32 = lines.iter().map(lh).sum();
             let mut c = ui.new_child(UiBuilder::new().max_rect(area.shrink(6.0)).id_salt("journal-list"));
-            ScrollArea::vertical().id_salt(("journal", j.tab as u8)).auto_shrink(false).show_viewport(&mut c, |ui, view| {
-                ui.set_height(total);
-                let o = ui.max_rect().min;
-                let w = ui.available_width();
-                let mut y = 0.0;
-                for l in &lines {
-                    let r = Rect::from_min_size(o + vec2(0.0, y), vec2(w, lh(l)));
-                    y += r.height();
-                    if y < view.top() || y - r.height() > view.bottom() {
-                        continue;
-                    }
-                    match l {
-                        Line::Day(d) => {
-                            ui.painter().text(
-                                pos2(r.left() + 10.0, r.bottom() - 8.0),
-                                Align2::LEFT_BOTTOM,
-                                d,
-                                semibold(12.5),
-                                pal.text_dim,
-                            );
+            ScrollArea::vertical().id_salt(("journal", j.tab as u8, j.filter as u8, &q)).auto_shrink(false).show_viewport(
+                &mut c,
+                |ui, view| {
+                    ui.set_height(total);
+                    let o = ui.max_rect().min;
+                    let w = ui.available_width();
+                    let mut y = 0.0;
+                    for l in &lines {
+                        let r = Rect::from_min_size(o + vec2(0.0, y), vec2(w, lh(l)));
+                        y += r.height();
+                        if y < view.top() || y - r.height() > view.bottom() {
+                            continue;
                         }
-                        Line::Item(i) if j.tab == JournalTab::Actions => self.journal_action(ui, r, *i, actions),
-                        Line::Item(i) => {
-                            if self.journal_row(ui, r, &list[*i], j.tab == JournalTab::Files, actions) {
-                                close = true;
+                        match l {
+                            Line::Day(d) => {
+                                ui.painter().text(
+                                    pos2(r.left() + 10.0, r.bottom() - 8.0),
+                                    Align2::LEFT_BOTTOM,
+                                    d,
+                                    semibold(12.5),
+                                    pal.text_dim,
+                                );
+                            }
+                            Line::Item(i) if j.tab == JournalTab::Actions => self.journal_action(ui, r, *i, actions),
+                            Line::Item(i) => {
+                                if self.journal_row(ui, r, &list[*i], j.tab == JournalTab::Files, actions) {
+                                    close = true;
+                                }
                             }
                         }
                     }
-                }
-            });
+                },
+            );
         });
         if closed || outside || close {
             return;
@@ -181,10 +206,15 @@ impl App {
         }
         let tw = x - ic.right() - 24.0;
         let g = elided(p, &name, FontId::proportional(14.0), pal.text, tw);
-        p.galley(pos2(ic.right() + 12.0, r.top() + 6.0), g, pal.text);
-        let parent = v.path.parent().map(|x| x.display().to_string()).unwrap_or_default();
-        let g = elided(p, &parent, FontId::proportional(12.0), pal.text_faint, tw);
-        p.galley(pos2(ic.right() + 12.0, r.top() + 25.0), g, pal.text_faint);
+        let compact = pal.interface == Interface::Minimal;
+        let y = if compact { r.center().y - g.size().y / 2. } else { r.center().y - 17. };
+        p.galley(pos2(ic.right() + 12.0, y), g, pal.text);
+        if !compact {
+            let parent = v.path.parent().map(|x| x.display().to_string()).unwrap_or_default();
+            let g = elided(p, &parent, FontId::proportional(12.0), pal.text_faint, tw);
+            p.galley(pos2(ic.right() + 12.0, r.center().y + 2.0), g, pal.text_faint);
+        }
+        let resp = resp.on_hover_text(v.path.display().to_string());
         if resp.middle_clicked() && !file {
             actions.push(Action::OpenInNewTab(v.path.clone()));
         } else if resp.clicked() && !close {
@@ -200,7 +230,12 @@ impl App {
         let p = ui.painter();
         let (g, c) = act_style(a.kind);
         let tile = Rect::from_center_size(pos2(r.left() + 24.0, r.center().y), vec2(28.0, 28.0));
-        p.rect_filled(tile, rad(8), mix(pal.card, c, 0.22));
+        if pal.interface != Interface::Minimal {
+            p.rect_filled(tile, rad(8), mix(pal.card, c, 0.22));
+        }
+        if pal.interface == Interface::Pro {
+            p.rect_filled(Rect::from_min_size(r.min + vec2(0., 6.), vec2(3., r.height() - 12.)), rad(1), c);
+        }
         paint_glyph(p, tile.center(), g, 13.0, c);
         let mut right = r.right() - 10.0;
         if a.undo.is_some() {
@@ -213,8 +248,16 @@ impl App {
             }
             right = b.left();
         }
-        let t = history::ago(a.at, history::now_secs());
+        let t = if pal.interface == Interface::Pro {
+            chrono::DateTime::from_timestamp(a.at, 0)
+                .map(|d| d.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+                .unwrap_or_default()
+        } else {
+            history::ago(a.at, history::now_secs())
+        };
         let tr = p.text(pos2(right - 8.0, r.center().y), Align2::RIGHT_CENTER, t, FontId::proportional(12.5), pal.text_faint);
+        ui.interact(Rect::from_min_max(r.min, pos2(right, r.bottom())), Id::new(("action-note", a.id)), Sense::hover())
+            .on_hover_text(&a.text);
         let g = elided(p, &a.text, FontId::proportional(14.0), pal.text, tr.left() - tile.right() - 24.0);
         p.galley(pos2(tile.right() + 12.0, r.center().y - g.size().y / 2.0), g, pal.text);
     }

@@ -15,6 +15,12 @@ pub(super) fn window(
     title: &str,
     add: impl FnOnce(&mut Ui),
 ) -> (bool, bool) {
+    let (pad, title_size, gap) = match pal.interface {
+        Interface::Minimal => (14, 17., 7.),
+        Interface::Pro => (18, 19., 10.),
+        Interface::Fluent => (24, 22., 16.),
+        Interface::Personal => (24, 21., 14.),
+    };
     let k = anim::progress(opened, 0.0, 170.0);
     if k < 1.0 {
         ctx.request_repaint();
@@ -32,14 +38,22 @@ pub(super) fn window(
                 .fill(pal.menu)
                 .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(rad(14))
-                .inner_margin(Margin::same(24)),
+                .inner_margin(Margin::same(pad)),
         )
         .show(ctx, |ui| {
             reach::dialog_root(ui, title, |ui| {
                 ui.set_opacity(k);
                 ui.set_width(width.min(ctx.content_rect().width() - 80.0));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).font(semibold(21.0)).color(pal.text));
+                    if pal.interface == Interface::Pro {
+                        let (mark, _) = ui.allocate_exact_size(vec2(4., 20.), Sense::hover());
+                        ui.painter().rect_filled(mark, rad(2), pal.accent);
+                    }
+                    let tw = (ui.available_width() - 42.).max(1.);
+                    ui.allocate_ui_with_layout(vec2(tw, 30.), egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(title).font(semibold(title_size)).color(pal.text)).truncate())
+                            .on_hover_text(title);
+                    });
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
                         ui.painter().rect_filled(r, rad(8), hover_fill(ui, resp.id, resp.hovered(), pal));
@@ -47,7 +61,7 @@ pub(super) fn window(
                         close = resp.on_hover_text("Закрыть (Esc)").say(Wt::Button, "Закрыть").clicked();
                     });
                 });
-                ui.add_space(14.0);
+                ui.add_space(gap);
                 add(ui);
             })
         });
@@ -60,7 +74,7 @@ pub(super) fn field(ui: &mut Ui, pal: &Palette, id: &str, text: &mut String, hin
 
 #[allow(clippy::too_many_arguments)]
 fn field_ex(ui: &mut Ui, pal: &Palette, id: &str, text: &mut String, hint: &str, w: f32, focus: &mut bool, secret: bool) -> Response {
-    let (r, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(w, pal.interface.navigation().height), Sense::hover());
     let id = Id::new(id);
     let on = ui.memory(|m| m.has_focus(id));
     ui.painter().rect(r, rad(8), pal.field, Stroke::new(1.0, if on { pal.accent } else { pal.border }), StrokeKind::Inside);
@@ -501,15 +515,25 @@ impl App {
                         })
                         .color(pal.text_dim),
                     );
-                    ui.add_space(12.0);
-                    for (src, dst) in conflicts.iter().take(3) {
-                        self.conflict_row(ui, src, dst);
-                        ui.add_space(6.0);
+                    if pal.interface == Interface::Pro {
+                        ui.add(
+                            egui::Label::new(RichText::new(dest.display().to_string()).monospace().size(12.).color(pal.accent)).truncate(),
+                        )
+                        .on_hover_text(dest.display().to_string());
                     }
-                    if conflicts.len() > 3 {
-                        ui.label(RichText::new(format!("…и ещё {}", conflicts.len() - 3)).size(12.0).color(pal.text_faint));
-                    }
-                    ui.add_space(14.0);
+                    ui.add_space(8.);
+                    let max_h = (ctx.content_rect().height() - 390.).clamp(72., 232.);
+                    ScrollArea::vertical().id_salt(("conflict-list", opened)).max_height(max_h).auto_shrink([false, true]).show_rows(
+                        ui,
+                        62.,
+                        conflicts.len(),
+                        |ui, range| {
+                            for (src, dst) in &conflicts[range] {
+                                self.conflict_row(ui, src, dst);
+                            }
+                        },
+                    );
+                    ui.add_space(10.0);
                     for (p, g, title, hint) in [
                         (Policy::KeepBoth, glyph::COPY, "Сохранить оба", "Новый получит имя с номером: «Имя (2)»"),
                         (Policy::Replace, glyph::REFRESH, "Заменить", replace_hint),
@@ -696,7 +720,8 @@ impl App {
 
     fn conflict_row(&self, ui: &mut Ui, src: &Path, dst: &Path) {
         let pal = self.pal;
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+        resp.on_hover_text(format!("{}\n→ {}", src.display(), dst.display()));
         let p = ui.painter();
         p.rect(r, rad(10), pal.card, Stroke::new(1.0, pal.card_border), StrokeKind::Inside);
         let (a, b) = (self.probe(src), self.probe(dst));
@@ -706,17 +731,20 @@ impl App {
         let x = r.left() + 56.0;
         let g = elided(p, &self.file_name_of(src), semibold(13.5), pal.text, r.width() - 72.0);
         p.galley(pos2(x, r.top() + 7.0), g, pal.text);
-        let newer = matches!((&a, &b), (Some(a), Some(b)) if a.modified > b.modified);
+        let order = a.as_ref().and_then(|e| e.modified).zip(b.as_ref().and_then(|e| e.modified)).map(|(x, y)| x.cmp(&y));
         let info = |e: &Option<Entry>| {
             e.as_ref().map(|e| {
                 let d = e.modified.map(format_time).unwrap_or_default();
                 if e.is_dir { format!("папка, {d}") } else { format!("{}, {d}", format_size(e.size)) }
             })
         };
-        for (i, (label, e, fresh)) in [("Новый", &a, newer), ("В папке", &b, !newer)].into_iter().enumerate() {
+        for (i, (label, e, fresh)) in
+            [("Новый", &a, order == Some(std::cmp::Ordering::Greater)), ("В папке", &b, order == Some(std::cmp::Ordering::Less))]
+                .into_iter()
+                .enumerate()
+        {
             let text = format!("{label}: {}{}", info(e).unwrap_or_default(), if fresh { " · свежее" } else { "" });
-            let same = matches!((&a, &b), (Some(a), Some(b)) if a.modified == b.modified);
-            let text = if same { text.replace(" · свежее", "") } else { text };
+
             let g = elided(p, &text, FontId::proportional(11.5), pal.text_dim, r.width() - 72.0);
             p.galley(pos2(x, r.top() + 26.0 + i as f32 * 15.0), g, pal.text_dim);
         }
@@ -963,16 +991,22 @@ impl App {
 
 /// Крупный вариант ответа в окне: значок, заголовок, пояснение.
 fn choice(ui: &mut Ui, pal: &Palette, g: char, title: &str, hint: &str, primary: bool) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-    let resp = resp.say(Wt::Button, format!("{title}. {hint}"));
+    let height = match pal.interface {
+        Interface::Minimal => 44.,
+        Interface::Fluent => 58.,
+        Interface::Pro => 48.,
+        _ => 52.,
+    };
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let resp = resp.say(Wt::Button, format!("{title}. {hint}")).on_hover_text(hint);
     let k = anim::flag(ui.ctx(), resp.id.with("hv"), resp.hovered(), 0.1);
     let p = ui.painter();
     let line = if primary { pal.accent } else { mix(pal.card_border, pal.accent, k * 0.6) };
     p.rect(r, rad(10), mix(pal.card, pal.hover_solid(), k), Stroke::new(1.0, line), StrokeKind::Inside);
     paint_glyph(p, pos2(r.left() + 24.0, r.center().y), g, 16.0, pal.accent);
-    p.text(pos2(r.left() + 48.0, r.top() + 9.0), Align2::LEFT_TOP, title, semibold(14.0), pal.text);
+    p.text(pos2(r.left() + 48.0, r.center().y - 17.), Align2::LEFT_TOP, title, semibold(14.0), pal.text);
     let h = elided(p, hint, FontId::proportional(12.0), pal.text_dim, r.width() - 60.0);
-    p.galley(pos2(r.left() + 48.0, r.top() + 29.0), h, pal.text_dim);
+    p.galley(pos2(r.left() + 48.0, r.center().y + 3.), h, pal.text_dim);
     resp.clicked()
 }
 

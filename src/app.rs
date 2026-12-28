@@ -988,9 +988,28 @@ pub enum JournalTab {
     Actions,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JournalFilter {
+    All,
+    Copies,
+    Moves,
+    Undoable,
+}
+impl JournalFilter {
+    pub fn accepts(self, kind: history::ActKind, undoable: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Copies => kind == history::ActKind::Copy,
+            Self::Moves => kind == history::ActKind::Move,
+            Self::Undoable => undoable,
+        }
+    }
+}
+
 /// Окно «История».
 pub struct Journal {
     pub tab: JournalTab,
+    pub filter: JournalFilter,
     pub query: String,
     pub opened: Instant,
     pub focus: bool,
@@ -4704,7 +4723,7 @@ impl App {
             }
             Action::OpenJournal(tab) => {
                 self.settings_open = false;
-                self.journal = Some(Journal { tab, query: String::new(), opened: Instant::now(), focus: true });
+                self.journal = Some(Journal { tab, filter: JournalFilter::All, query: String::new(), opened: Instant::now(), focus: true });
             }
             Action::ClearHistory(from) => {
                 let s = &mut self.settings;
