@@ -57,6 +57,64 @@ impl Interface {
         }
     }
 }
+#[derive(Clone, Copy)]
+struct FilePanel {
+    status: f32,
+    preview_pad: i8,
+    property: f32,
+    picture: f32,
+    selection: f32,
+}
+impl Interface {
+    fn files(self) -> FilePanel {
+        match self {
+            Self::Personal => FilePanel { status: 30., preview_pad: 18, property: 32., picture: 180., selection: 48. },
+            Self::Fluent => FilePanel { status: 34., preview_pad: 18, property: 34., picture: 232., selection: 52. },
+            Self::Minimal => FilePanel { status: 26., preview_pad: 10, property: 24., picture: 132., selection: 38. },
+            Self::Pro => FilePanel { status: 30., preview_pad: 12, property: 26., picture: 164., selection: 42. },
+        }
+    }
+}
+
+fn selection_width(width: f32, badge: f32, size: f32, buttons: &mut [f32], mode: Interface) -> (f32, bool, bool, bool) {
+    let limit = (width - 16.).max(0.);
+    let base = 64. + badge;
+    let compact = mode == Interface::Minimal || base + size + buttons.iter().sum::<f32>() > limit;
+    if compact {
+        buttons.fill(match mode {
+            Interface::Minimal => 30.,
+            Interface::Pro => 34.,
+            _ => 38.,
+        });
+    }
+    let mut body = base + buttons.iter().sum::<f32>();
+    let overflow = body > limit;
+    if overflow {
+        body = base + 36.;
+    }
+    let with_size = size > 0. && body + size <= limit;
+    (body + if with_size { size } else { 0. }, compact, with_size, overflow)
+}
+
+fn status_summary(mode: Interface, total: usize, selected: usize, bytes: u64, details: &str) -> String {
+    if selected == 0 {
+        return if mode == Interface::Minimal {
+            plural(total, "элемент", "элемента", "элементов")
+        } else {
+            details.to_owned()
+        };
+    }
+    let mut info = match mode {
+        Interface::Minimal => format!("{selected} / {total}"),
+        Interface::Pro => format!("Выбрано {selected} из {total}"),
+        _ => format!("Выбрано {}", plural(selected, "элемент", "элемента", "элементов")),
+    };
+    if bytes > 0 {
+        info.push_str(&format!(" · {}", format_size(bytes)));
+    }
+    info
+}
+
 impl Palette {
     fn menu_height(&self) -> f32 {
         match self.interface {
@@ -785,7 +843,7 @@ impl App {
 
         if look.shown("status") {
             Panel::bottom("status")
-                .exact_size(30.0)
+                .exact_size(pal.interface.files().status)
                 .show_separator_line(false)
                 .frame(Frame::NONE.fill(veil(pal.content, under_all)).inner_margin(Margin { left: 16, right: 10, top: 0, bottom: 0 }))
                 .show(ui, |ui| self.status_bar(ui, &mut actions));
@@ -825,17 +883,19 @@ impl App {
                 };
         let show_preview = self.settings.preview && !self.tab().is_home() && !self.preview_auto_hidden;
         if show_preview {
+            let pad = pal.interface.files().preview_pad;
+            let inset = f32::from(pad);
             let pv_max = (win_w * 0.34).clamp(250.0, 560.0);
             Panel::right("preview")
                 .resizable(true)
                 .default_size((win_w * 0.24).clamp(250.0, 330.0))
                 .size_range(250.0..=pv_max)
                 .show_separator_line(false)
-                .frame(Frame::NONE.fill(veil(pal.sidebar, under_all)).inner_margin(Margin::same(18)))
+                .frame(Frame::NONE.fill(veil(pal.sidebar, under_all)).inner_margin(Margin::same(pad)))
                 .show(ui, |ui| {
                     let r = ui.max_rect();
                     ui.painter().line_segment(
-                        [pos2(r.left() - 18.0, r.top() - 18.0), pos2(r.left() - 18.0, r.bottom() + 18.0)],
+                        [pos2(r.left() - inset, r.top() - inset), pos2(r.left() - inset, r.bottom() + inset)],
                         Stroke::new(1.0, pal.divider),
                     );
                     // Содержимое — в области точного размера: иначе широкий блок понемногу раздвигал бы панель.
@@ -2690,19 +2750,35 @@ impl App {
         let drop_hover =
             drag_active && e.is_dir && ui.rect_contains_pointer(rect) && !self.drag.as_ref().is_some_and(|d| d.paths.contains(&e.path));
         let hovered = resp.hovered() && !drag_active;
+        let minimal = pal.interface == Interface::Minimal;
+        let pro = pal.interface == Interface::Pro;
+        let fluent = pal.interface == Interface::Fluent;
         let corner = rad(match style {
+            _ if minimal => 3,
+            Style::Row | Style::Line if pro => 4,
             Style::Row => 9,
             Style::Line => 7,
             _ => 12,
         });
         let hk = anim::flag(ui.ctx(), id.with("hv"), hovered || drop_hover, 0.1);
         let sk = anim::flag(ui.ctx(), id.with("sel"), selected, 0.12);
-        if style == Style::Card {
+        if pro && style == Style::Row && vi % 2 == 1 {
+            p.rect_filled(rect, corner, pal.text.gamma_multiply(0.035));
+        }
+        if style == Style::Card && !minimal {
             p.rect(rect, corner, mix(pal.card, pal.hover_solid(), hk), Stroke::new(1.0, pal.card_border), StrokeKind::Inside);
+        } else if minimal && style == Style::Card {
+            p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1., pal.divider));
+            if hk > 0. {
+                p.rect_filled(rect, corner, pal.hover.gamma_multiply(hk));
+            }
         }
         if sk > 0.0 {
             p.rect_filled(rect, corner, if hovered { pal.selection_hover } else { pal.selection }.gamma_multiply(sk));
-            p.rect_stroke(rect, corner, Stroke::new(1.0, pal.selection_border.gamma_multiply(sk)), StrokeKind::Inside);
+            if !minimal {
+                let edge = if pro { pal.accent } else { pal.selection_border };
+                p.rect_stroke(rect, corner, Stroke::new(if fluent { 1.5 } else { 1. }, edge.gamma_multiply(sk)), StrokeKind::Inside);
+            }
         } else if style != Style::Card && hk > 0.0 {
             p.rect_filled(rect, corner, pal.hover.gamma_multiply(hk));
         }
@@ -2731,7 +2807,13 @@ impl App {
                 let cy = rect.center().y;
                 // В компактном виде — одна строка текста и мелкий значок.
                 let slim = rect.height() < 38.0;
-                let ts = if slim { 22.0 } else { 34.0 };
+                let ts = if slim {
+                    22.0
+                } else if minimal {
+                    26.
+                } else {
+                    34.0
+                };
                 let tile = Rect::from_min_size(pos2(rect.left() + 10.0, cy - ts / 2.0), vec2(ts, ts));
                 // Программы и ярлыки — с их настоящей иконкой (на Windows), остальное — цветная плитка.
                 let real_icon = (crate::thumbs::source_for(e) == Some(crate::thumbs::Src::ShellIcon) && !faded)
@@ -2749,7 +2831,7 @@ impl App {
                     None if e.is_dir && (slim || self.folder_look_of(&e.path) != (None, None)) => {
                         self.folder_icon(&p, tile.shrink(ts * 0.06), &e.path)
                     }
-                    None if slim => paint_entry_icon(&p, tile, e.kind, &e.ext, false),
+                    None if slim || minimal => paint_entry_icon(&p, tile, e.kind, &e.ext, false),
                     None => paint_ext_tile(&p, tile, e, &pal),
                 }
                 mark = tile.right_bottom() - vec2(2.0, 3.0);
@@ -2780,7 +2862,7 @@ impl App {
                     }
                 }
                 for (k, x, w) in cols {
-                    let font = FontId::proportional(13.0);
+                    let font = if pro && k == SortKey::Size { FontId::monospace(12.) } else { FontId::proportional(13.0) };
                     let text = match k {
                         SortKey::Size if e.is_dir => continue,
                         SortKey::Size => {
@@ -2943,6 +3025,21 @@ impl App {
                     let g = wrapped(&p, &e.name, FontId::proportional(13.0), text_col, name_rect.width(), 2, true);
                     p.galley(pos2(name_rect.center().x, name_rect.top()), g, text_col);
                 }
+            }
+        }
+        if sk > 0. && !renaming {
+            let ink = pal.accent.gamma_multiply(sk);
+            if fluent && matches!(style, Style::Tile | Style::Photo | Style::Card) && rect.width() > 48. {
+                let c = rect.right_top() + vec2(-13., 13.);
+                p.circle_filled(c, 9., ink);
+                paint_glyph(&p, c, glyph::CHECK, 10., pal.on_accent.gamma_multiply(sk));
+            } else if minimal || fluent || pro {
+                let margin = if pro { 2. } else { 6. };
+                let bar = Rect::from_min_size(
+                    rect.min + vec2(1., margin),
+                    vec2(if pro { 4. } else { 3. }, (rect.height() - 2. * margin).max(1.)),
+                );
+                p.rect_filled(bar, rad(2), ink);
             }
         }
         if let Some(k) = crate::cloud::kept(e) {
@@ -3114,18 +3211,16 @@ impl App {
         let size_w =
             if size_txt.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(size_txt.clone(), font.clone(), pal.text).size().x + 12.0 };
         let badge_w = (ui.painter().layout_no_wrap(n.to_string(), semibold(13.0), pal.text).size().x + 14.0).max(30.0);
-        let mut total = 8.0 + badge_w + 10.0 + size_w + widths.iter().sum::<f32>() + 46.0;
-        // На узком окне — только значки, чтобы плашка не наезжала на боковую панель.
-        let compact = total > area.width() - 16.0;
-        if compact {
-            widths.fill(38.0);
-            total = 8.0 + badge_w + 10.0 + size_w + widths.iter().sum::<f32>() + 46.0;
+        let (total, compact, with_size, overflow) = selection_width(area.width(), badge_w, size_w, &mut widths, pal.interface);
+        if total > area.width() {
+            return;
         }
+        let height = pal.interface.files().selection;
         let ease = anim::ease_out(k);
         let center_x = area.center().x;
         ctx.data_mut(|d| d.insert_temp(Id::new("content-cx"), center_x));
-        let y = area.bottom() - 18.0 - 48.0 + (1.0 - ease) * 28.0;
-        let bar = Rect::from_min_size(pos2(center_x - total / 2.0, y), vec2(total, 48.0));
+        let y = area.bottom() - 14.0 - height + (1.0 - ease) * 28.0;
+        let bar = Rect::from_min_size(pos2(center_x - total / 2.0, y), vec2(total, height));
         let layer = egui::LayerId::new(Order::Middle, Id::new("selbar-layer"));
         let mut p = ctx.layer_painter(layer);
         p.multiply_opacity(k);
@@ -3142,30 +3237,48 @@ impl App {
         p.rect_filled(badge, rad(8), pal.accent);
         p.text(badge.center(), Align2::CENTER_CENTER, n.to_string(), semibold(13.0), pal.on_accent);
         let mut x = badge.right() + 10.0;
-        if !size_txt.is_empty() {
+        if with_size {
             p.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, &size_txt, font.clone(), pal.text_dim);
             x += size_w;
         }
         let ui_layer = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(bar));
-        for (i, (g, label, action, danger)) in items.into_iter().enumerate() {
-            let r = Rect::from_min_size(pos2(x, bar.top() + 6.0), vec2(widths[i], 36.0));
-            let resp = ui_layer.interact(r, Id::new(("selbar-btn", i)), Sense::click()).say(Wt::Button, label);
-            let col = if danger { pal.danger } else { pal.text };
-            p.rect_filled(r, rad(9), hover_fill(&ui_layer, resp.id, resp.hovered(), &pal));
-            paint_glyph(&p, pos2(r.left() + if compact { 19.0 } else { 17.0 }, r.center().y), g, 14.0, col);
-            let resp = if compact {
-                resp.on_hover_text(label)
-            } else {
-                p.text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, font.clone(), col);
-                resp
-            };
-            if resp.clicked() && k > 0.9 {
-                actions.push(action);
+        if overflow {
+            let r = Rect::from_center_size(pos2(x + 18., bar.center().y), vec2(36., height - 6.));
+            let more = ui_layer.interact(r, Id::new("selbar-more"), Sense::click()).say(Wt::Button, "Действия с выбранными элементами");
+            p.rect_filled(r, rad(6), hover_fill(&ui_layer, more.id, more.hovered(), &pal));
+            paint_glyph(&p, r.center(), glyph::MORE, 16., pal.text);
+            dropdown(&ui_layer, &more, &pal, |ui| {
+                for (g, label, action, danger) in items {
+                    if danger {
+                        menu_sep(ui, &pal);
+                    }
+                    if menu_item(ui, &pal, Some(g), label, "", true) {
+                        actions.push(action);
+                    }
+                }
+            });
+            x += 36.;
+        } else {
+            for (i, (g, label, action, danger)) in items.into_iter().enumerate() {
+                let r = Rect::from_min_size(pos2(x, bar.top() + 4.0), vec2(widths[i], height - 8.));
+                let resp = ui_layer.interact(r, Id::new(("selbar-btn", i)), Sense::click()).say(Wt::Button, label);
+                let col = if danger { pal.danger } else { pal.text };
+                p.rect_filled(r, rad(9), hover_fill(&ui_layer, resp.id, resp.hovered(), &pal));
+                paint_glyph(&p, pos2(r.left() + if compact { widths[i] / 2. } else { 17.0 }, r.center().y), g, 14.0, col);
+                let resp = if compact {
+                    resp.on_hover_text(label)
+                } else {
+                    p.text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, font.clone(), col);
+                    resp
+                };
+                if resp.clicked() && k > 0.9 {
+                    actions.push(action);
+                }
+                x += widths[i];
             }
-            x += widths[i];
         }
         p.line_segment([pos2(x + 4.0, bar.top() + 12.0), pos2(x + 4.0, bar.bottom() - 12.0)], Stroke::new(1.0, pal.border));
-        let cr = Rect::from_min_size(pos2(x + 8.0, bar.top() + 6.0), vec2(36.0, 36.0));
+        let cr = Rect::from_min_size(pos2(x + 8.0, bar.top() + 4.0), vec2(36.0, height - 8.));
         let cresp = ui_layer
             .interact(cr, Id::new("selbar-close"), Sense::click())
             .on_hover_text("Снять выделение (Esc)")
@@ -3682,36 +3795,78 @@ impl App {
 
     fn preview_pane(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let pal = self.pal;
+        let mode = pal.interface;
+        let panel = mode.files();
+        let minimal = mode == Interface::Minimal;
+        let pro = mode == Interface::Pro;
+        let fluent = mode == Interface::Fluent;
         let t = self.tab();
-        let sel: Vec<Entry> = if t.selected.is_empty() {
+        let (n_sel, size_sel) = t.selection_stats();
+        let sel: Vec<Entry> = if n_sel == 0 {
             Vec::new()
         } else {
-            t.view.iter().map(|&i| &t.entries[i]).filter(|e| t.selected.contains(&e.path)).take(2).cloned().collect()
+            t.view
+                .iter()
+                .map(|&i| &t.entries[i])
+                .filter(|e| t.selected.contains(&e.path))
+                .take(n_sel.min(if pro {
+                    6
+                } else if minimal {
+                    1
+                } else {
+                    2
+                }))
+                .cloned()
+                .collect()
         };
-        let (n_sel, size_sel) = t.selection_stats();
+        let preview_id = Id::new(("preview-body", t.id, sel.first().map_or(&t.path, |e| &e.path), n_sel > 1));
         let in_archive = t.in_archive;
-        let folder_entry = if t.is_folder() {
+        let folder_entry = if sel.is_empty() && t.is_folder() {
             let p = t.path.clone();
             // К диску в каждом кадре не обращаемся, а сетевую папку спрашиваем в фоне: без сети ответа ждать долго.
             self.probe(&p)
         } else {
             None
         };
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ScrollArea::vertical().id_salt(preview_id).auto_shrink(false).show(ui, |ui| {
             let w = ui.available_width();
             if n_sel > 1 {
-                let (r, _) = ui.allocate_exact_size(vec2(w, 150.0), Sense::hover());
-                let p = ui.painter();
-                for (k, e) in sel.iter().rev().enumerate() {
-                    let off = vec2(k as f32 * 18.0 - 9.0, -(k as f32) * 10.0 + 5.0);
-                    paint_entry_icon(p, Rect::from_center_size(r.center() + off, vec2(100.0, 100.0)), e.kind, &e.ext, true);
+                if !minimal && !pro {
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 150.0), Sense::hover());
+                    let p = ui.painter();
+                    for (k, e) in sel.iter().rev().enumerate() {
+                        let off = vec2(k as f32 * 18.0 - 9.0, -(k as f32) * 10.0 + 5.0);
+                        paint_entry_icon(p, Rect::from_center_size(r.center() + off, vec2(100.0, 100.0)), e.kind, &e.ext, true);
+                    }
+                    ui.add_space(8.0);
                 }
-                ui.add_space(8.0);
-                ui.label(RichText::new(format!("Выбрано {}", plural(n_sel, "элемент", "элемента", "элементов"))).font(semibold(17.0)));
+                ui.label(RichText::new(format!("Выбрано {}", plural(n_sel, "элемент", "элемента", "элементов"))).font(semibold(
+                    if minimal {
+                        14.
+                    } else if fluent {
+                        18.
+                    } else {
+                        16.
+                    },
+                )));
                 if size_sel > 0 {
                     ui.label(RichText::new(format!("Размер файлов: {}", format_size(size_sel))).color(pal.text_dim));
                 }
-                ui.add_space(12.0);
+                if pro {
+                    ui.add_space(6.);
+                    for entry in &sel {
+                        let (r, resp) = ui.allocate_exact_size(vec2(w, 28.), Sense::hover());
+                        let label = elided(ui.painter(), &entry.name, FontId::proportional(13.), pal.text, (w - 86.).max(1.));
+                        ui.painter().galley(pos2(r.left(), r.center().y - label.size().y / 2.), label, pal.text);
+                        let value = if entry.is_dir { "Папка".to_owned() } else { format_size(entry.size) };
+                        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, value, FontId::monospace(11.), pal.text_dim);
+                        resp.on_hover_text(entry.path.display().to_string());
+                    }
+                    if n_sel > sel.len() {
+                        ui.label(RichText::new(format!("Ещё {}", n_sel - sel.len())).color(pal.text_dim));
+                    }
+                }
+                ui.add_space(if minimal { 6. } else { 12. });
                 if !self.settings.labels.is_empty() {
                     ui.label(RichText::new("Копировать в метку").size(12.0).color(pal.text_faint));
                     ui.add_space(4.0);
@@ -3739,14 +3894,23 @@ impl App {
             if !text_preview {
                 // Лист PDF высокий: в обычной рамке текст не разобрать.
                 let ph = if e.is_dir {
-                    78.0
+                    if minimal {
+                        48.
+                    } else if fluent {
+                        96.
+                    } else {
+                        78.
+                    }
                 } else if crate::thumbs::is_paged(&e) && !matches!(e.kind, FileKind::Presentation) {
                     300.0
                 } else {
-                    180.0
+                    panel.picture
                 };
                 let icon_size = (ph - 20.0_f32).min(110.0);
                 let (r, _) = ui.allocate_exact_size(vec2(w, ph), Sense::hover());
+                if fluent {
+                    ui.painter().rect_filled(r, rad(14), pal.card);
+                }
                 let mut drawn = false;
                 if let Some(src) = crate::thumbs::source_for(&e) {
                     let icon = src == crate::thumbs::Src::ShellIcon;
@@ -3781,11 +3945,19 @@ impl App {
                     ui.painter().rect_filled(br, rad(5), Color32::from_black_alpha(140));
                     ui.painter().galley(br.min + vec2(6.0, 3.0), gl, Color32::WHITE);
                 }
-                ui.add_space(12.0);
+                ui.add_space(if minimal { 6. } else { 12. });
             }
             ui.add(
-                egui::Label::new(RichText::new(if e.is_dir { self.folder_title(&e.path) } else { e.name.clone() }).font(semibold(17.0)))
-                    .wrap(),
+                egui::Label::new(RichText::new(if e.is_dir { self.folder_title(&e.path) } else { e.name.clone() }).font(semibold(
+                    if minimal {
+                        14.
+                    } else if fluent {
+                        18.
+                    } else {
+                        16.
+                    },
+                )))
+                .wrap(),
             );
             ui.add_space(6.0);
             let in_label = e.path.parent().and_then(|pp| self.label_for(pp)).cloned();
@@ -3815,7 +3987,7 @@ impl App {
                 }
             });
             if let Preview::Markdown(_, doc, _) = &pv {
-                ui.add_space(12.0);
+                ui.add_space(if minimal { 6. } else { 12. });
                 Frame::NONE
                     .fill(pal.content)
                     .stroke(Stroke::new(1.0, pal.divider))
@@ -3823,14 +3995,23 @@ impl App {
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ScrollArea::vertical().id_salt(("md-prev", &e.path)).max_height(420.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            self.markdown(ui, &e.path, doc, md::Look::SIDE, actions);
-                        });
+                        ScrollArea::vertical()
+                            .id_salt(("md-prev", &e.path))
+                            .max_height(if pro {
+                                500.
+                            } else if minimal {
+                                280.
+                            } else {
+                                420.
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                self.markdown(ui, &e.path, doc, md::Look::SIDE, actions);
+                            });
                     });
             }
             if let Preview::Text(s, _) = &pv {
-                ui.add_space(12.0);
+                ui.add_space(if minimal { 6. } else { 12. });
                 // В узкой панели хватает начала; целиком — в быстром просмотре.
                 let s = &s[..s.floor_char_boundary(24 << 10)];
                 Frame::NONE
@@ -3840,17 +4021,35 @@ impl App {
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ScrollArea::both().id_salt(("text-prev", &e.path)).max_height(380.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(s).monospace().size(13.0).color(pal.text)).extend());
-                        });
+                        ScrollArea::both()
+                            .id_salt(("text-prev", &e.path))
+                            .max_height(if pro {
+                                500.
+                            } else if minimal {
+                                260.
+                            } else {
+                                380.
+                            })
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(s).monospace().size(13.0).color(pal.text)).extend());
+                            });
                     });
             }
-            ui.add_space(12.0);
+            ui.add_space(if minimal { 6. } else { 12. });
             Frame::NONE
-                .fill(pal.card)
-                .stroke(Stroke::new(1.0, pal.card_border))
+                .fill(if minimal { Color32::TRANSPARENT } else { pal.card })
+                .stroke(if minimal { Stroke::NONE } else { Stroke::new(1.0, pal.card_border) })
                 .corner_radius(rad(12))
-                .inner_margin(Margin::symmetric(14, 4))
+                .inner_margin(Margin::symmetric(
+                    if minimal {
+                        4
+                    } else if pro {
+                        8
+                    } else {
+                        14
+                    },
+                    4,
+                ))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let mut rows: Vec<(String, String)> = Vec::new();
@@ -3889,10 +4088,11 @@ impl App {
                     };
                     let n = rows.len() + usize::from(place.is_some());
                     for (i, (k, v)) in rows.into_iter().enumerate() {
-                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                        let (rect, value_resp) = ui.allocate_exact_size(vec2(ui.available_width(), panel.property), Sense::hover());
                         let p = ui.painter();
                         p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, k, FontId::proportional(13.0), pal.text_dim);
-                        let g = elided(p, &v, FontId::proportional(13.0), pal.text, rect.width() - 100.0);
+                        let g = elided(p, &v, FontId::proportional(13.0), pal.text, (rect.width() - 100.0).max(1.));
+                        value_resp.on_hover_text(v);
                         p.galley(pos2(rect.right() - g.size().x, rect.center().y - g.size().y / 2.0), g, pal.text);
                         if i + 1 < n {
                             p.line_segment(
@@ -3998,17 +4198,40 @@ impl App {
         ui.painter().line_segment([pos2(r.left() - 16.0, r.top()), pos2(r.right() + 10.0, r.top())], Stroke::new(1.0, pal.divider));
         ui.horizontal_centered(|ui| {
             let small = |s: String| RichText::new(s).size(12.0).color(pal.text_faint);
-            let job_count = self.jobs.len();
-            if job_count > 0 {
-                ui.add(egui::Spinner::new().size(12.0).color(pal.accent));
-                ui.label(small(format!("Выполняется операций: {job_count}")));
+            let mode = pal.interface;
+            let t = self.tab();
+            let (n, bytes) = if mode == Interface::Personal || t.is_home() { (0, 0) } else { t.selection_stats() };
+            let jobs = self.jobs.len();
+            let mut info = if mode == Interface::Minimal && t.is_home() {
+                format!("{} · Команды", crate::keys::label("Ctrl+K"))
+            } else if t.is_home() || mode == Interface::Personal {
+                format!("{} — команды и переход по папкам · {} — отменить", crate::keys::label("Ctrl+K"), crate::keys::label("Ctrl+Z"))
             } else {
-                ui.label(small(format!(
-                    "{} — команды и переход по папкам · {} — отменить",
-                    crate::keys::label("Ctrl+K"),
-                    crate::keys::label("Ctrl+Z")
-                )));
+                let details = if n == 0 && mode != Interface::Minimal { t.folder_stats(self.settings.show_hidden) } else { String::new() };
+                status_summary(mode, t.view.len(), n, bytes, &details)
+            };
+            if mode == Interface::Pro && !t.is_home() {
+                if let Some(pair) = self.split {
+                    let side = if pair[0] == t.id { "Слева" } else { "Справа" };
+                    info = format!("{side} · {info}");
+                }
+                info.push_str(&format!(
+                    " · {}",
+                    crate::app::PRESETS[crate::app::preset_of(self.settings.view, self.settings.look.tile)].name
+                ));
             }
+            if jobs > 0 {
+                ui.add(egui::Spinner::new().size(12.).color(pal.accent));
+                info = format!("Операций: {jobs} · {info}");
+            }
+            let has_slider = matches!(self.settings.view, ViewMode::Tiles | ViewMode::Gallery);
+            let zoom = !self.settings.zoom_auto && (self.applied_zoom - 1.).abs() > 0.001;
+            let reserved = 308. + if has_slider { 100. } else { 0. } + if zoom { 72. } else { 0. };
+            let width = (ui.available_width() - reserved).max(1.);
+            let color = if n > 0 && mode != Interface::Personal { pal.accent } else { pal.text_dim };
+            ui.allocate_ui_with_layout(vec2(width, 22.), egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&info).size(12.).color(color)).truncate()).on_hover_text(info);
+            });
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let v = self.settings.view;
@@ -5069,6 +5292,120 @@ mod tests {
 #[cfg(test)]
 mod pane_tests {
     use super::*;
+    // В дочернем процессе профиль, шрифты и анимация не влияют на остальные тесты.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn file_panels_render_in_all_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("STRIZH_PANEL_CHILD").is_none() {
+            std::fs::write(dir.path().join("settings.json"), r#"{"welcomed":true,"instant":false,"update_check":false}"#).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "view::pane_tests::file_panels_render_in_all_profiles", "--nocapture"])
+                .env("STRIZH_TEST_PROFILE", dir.path())
+                .env("STRIZH_PANEL_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        assert!(std::env::var_os("STRIZH_TEST_PROFILE").is_some());
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some(dir.path().to_path_buf()), true);
+        crate::anim::set_reduced(true);
+        let t = app.tab_mut();
+        for i in 0..8 {
+            let path = dir.path().join(format!("Example-{i}.txt"));
+            std::fs::write(&path, "Test preview").unwrap();
+            t.entries.push(Entry::from_path(&path).unwrap());
+        }
+        t.view = (0..8).collect();
+        for mode in Interface::MODES {
+            app.settings.look = mode.initial();
+            for dark in [true, false] {
+                app.pal = Palette::build(dark, &app.settings.look, None);
+                for many in [false, true] {
+                    let t = app.tab_mut();
+                    if many {
+                        t.select_all();
+                    } else {
+                        t.select_only(t.entries[0].path.clone());
+                    }
+                    let mut out = ctx.run_ui(Default::default(), |ui| {
+                        let mut actions = vec![];
+                        let mut child = |id, x, y, w, h| {
+                            ui.new_child(UiBuilder::new().id_salt(id).max_rect(Rect::from_min_size(pos2(x, y), vec2(w, h))))
+                        };
+                        app.preview_pane(&mut child("preview", 650., 0., 240., 680.), &mut actions);
+                        app.status_bar(&mut child("status", 0., 700., 890., mode.files().status), &mut actions);
+                        let mut body = child("body", 0., 0., 630., 680.);
+                        for (i, style) in [Style::Row, Style::Card, Style::Line, Style::Tile, Style::Photo].into_iter().enumerate() {
+                            let r = Rect::from_min_size(pos2(0., i as f32 * 125.), vec2(260., 115.));
+                            app.draw_item(&mut body, i, r, style, 1., false, &mut vec![], &mut actions);
+                        }
+                        app.selection_bar(&mut body, Rect::from_min_size(pos2(0., 0.), vec2(210., 680.)), &mut actions);
+                        assert!(actions.is_empty());
+                    });
+                    out.textures_delta.clear();
+                    let labels: Vec<_> = out
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) => Some(t.galley.text()),
+                            _ => None,
+                        })
+                        .collect();
+                    let (count, bytes) = app.tab().selection_stats();
+                    let expected = status_summary(mode, 8, count, bytes, "");
+                    assert!(labels.iter().any(|text| text.starts_with(&expected)), "{mode:?} {labels:?}");
+                    assert!(labels.iter().any(|s| s.contains("Example-0")), "{mode:?} {labels:?}");
+                    if many {
+                        assert!(labels.iter().any(|s| s.contains("Выбрано 8")), "{mode:?} {labels:?}");
+                        assert_eq!(labels.contains(&"Ещё 2"), mode == Interface::Pro);
+                    } else {
+                        assert!(labels.iter().any(|s| s.contains("Test preview")), "{mode:?} {labels:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selection_actions_fit_split_and_wide_panes() {
+        for mode in Interface::MODES {
+            for width in [180., 220., 280., 352., 550., 980.] {
+                for count in 1..=6 {
+                    let mut buttons = vec![126.; count];
+                    let (total, compact, size, overflow) = selection_width(width, 56., 90., &mut buttons, mode);
+                    assert!(total <= width - 16.);
+                    assert!(!overflow || compact);
+                    assert_eq!(total, 120. + if size { 90. } else { 0. } + if overflow { 36. } else { buttons.iter().sum::<f32>() });
+                    if width == 180. {
+                        assert!(!size);
+                    }
+                    if width == 980. {
+                        assert!(!overflow && size);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_tracks_visible_selection() {
+        assert_eq!(status_summary(Interface::Minimal, 12, 3, 0, ""), "3 / 12");
+        assert_eq!(status_summary(Interface::Pro, 12, 3, 0, ""), "Выбрано 3 из 12");
+        assert_eq!(status_summary(Interface::Fluent, 12, 0, 0, "12 файлов"), "12 файлов");
+        for mode in Interface::MODES {
+            assert!(status_summary(mode, 12, 3, 1024, "").ends_with(&format_size(1024)));
+        }
+    }
+
     #[test]
     fn split_navigation_fits_all_profiles() {
         for mode in Interface::MODES {
