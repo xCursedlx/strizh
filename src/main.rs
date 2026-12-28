@@ -290,3 +290,5 @@ mod tests {
         assert_eq!(super::clean_arg("\"C:\\Папка с пробелом\""), "C:\\Папка с пробелом");
     }
 }
+
+mod cleanup;

@@ -62,7 +62,14 @@ pub(super) fn window(
                     });
                 });
                 ui.add_space(gap);
-                add(ui);
+                let height = ctx.content_rect().height();
+                if height < 460. {
+                    // После масштабирования Windows доступная высота может быть меньше минимума окна.
+                    let room = (height - 2. * f32::from(pad) - gap - 62.).max(80.);
+                    ScrollArea::vertical().id_salt(("short-modal", id, opened)).max_height(room).auto_shrink([false, true]).show(ui, add);
+                } else {
+                    add(ui);
+                }
             })
         });
     (close || !popup && ctx.input(|i| i.key_pressed(Key::Escape)), !popup && m.backdrop_response.clicked())

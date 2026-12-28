@@ -650,6 +650,7 @@ pub fn time_left(bytes: u64, speed: f64) -> String {
 
 /// Окна «Что занимает место» и «Одинаковые файлы».
 pub struct Tool {
+    pub cleanup: Option<crate::cleanup::Review>,
     pub serial: u64,
     pub root: PathBuf,
     pub opened: Instant,
@@ -3369,7 +3370,7 @@ impl App {
         }
         self.tool_serial += 1;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.tool = Some(Tool { serial: self.tool_serial, root, opened: Instant::now(), cancel: cancel.clone(), kind });
+        self.tool = Some(Tool { cleanup: None, serial: self.tool_serial, root, opened: Instant::now(), cancel: cancel.clone(), kind });
         (self.tool_serial, cancel)
     }
 

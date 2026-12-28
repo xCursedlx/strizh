@@ -76,6 +76,17 @@ impl App {
 
     fn space_map(&self, ui: &mut Ui, t: &mut Tool, h: f32, actions: &mut Vec<Action>) -> bool {
         let pal = self.pal;
+        if let Some(review) = &mut t.cleanup {
+            match review.show(ui, h) {
+                crate::cleanup::Outcome::Back => t.cleanup = None,
+                crate::cleanup::Outcome::Trash(paths) => {
+                    actions.push(Action::Delete { paths, permanent: false });
+                    return true;
+                }
+                _ => {}
+            }
+            return false;
+        }
         let ToolKind::Map { pr, node, trail } = &mut t.kind else { return false };
         let Some(root) = node else {
             let (b, f) = (pr.bytes.load(Ordering::Relaxed), pr.files.load(Ordering::Relaxed));
@@ -109,7 +120,12 @@ impl App {
         let dir = trail.iter().fold(t.root.clone(), |p, n| p.join(n));
         ui.add_space(4.0);
         let files = plural(cur.files, "файл", "файла", "файлов");
-        ui.label(RichText::new(format!("{} · {files}", format_size(cur.size))).size(13.0).color(pal.text_dim));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} · {files}", format_size(cur.size))).size(13.0).color(pal.text_dim));
+            if ui.button("Разбор для GPT / Claude").clicked() {
+                t.cleanup = Some(crate::cleanup::Review::new(&dir, cur));
+            }
+        });
         ui.add_space(8.0);
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), h - 30.0), Sense::hover());
         if cur.size == 0 {
