@@ -204,7 +204,13 @@ fn menu_item_ex(
     if enabled && (resp.hovered() || resp.has_focus()) {
         p.rect_filled(rect, rad(6), pal.hover);
     }
-    let col = if enabled { pal.text } else { pal.text_faint };
+    let col = if !enabled {
+        pal.text_faint
+    } else if g == Some(glyph::DELETE) {
+        pal.danger
+    } else {
+        pal.text
+    };
     if let Some(c) = dot {
         p.circle_filled(pos2(rect.left() + 18.0, rect.center().y), 5.0, c);
     } else if let Some(g) = g {
@@ -639,6 +645,18 @@ const QUICK_COLORS: [Color32; 7] = [
 /// Действие для Главной: текст, когда, вид, номер для отмены.
 type Activity = (String, String, history::ActKind, Option<u64>);
 
+/// Два адреса помещаются в прежнюю строку навигации. Даже при сильном
+/// смещении разделителя у короткого поля остаётся место для ввода.
+fn pane_addresses(area: Rect, ratio: f32) -> [Rect; 2] {
+    let gap = 8.0;
+    let available = (area.width() - gap).max(0.);
+    let min = 150.0_f32.min(available * 0.5);
+    let ratio = if ratio.is_finite() { ratio.clamp(0.25, 0.75) } else { 0.5 };
+    let left = (available * ratio).clamp(min, available - min);
+    let edge = area.left() + left;
+    [Rect::from_min_max(area.min, pos2(edge, area.bottom())), Rect::from_min_max(pos2(edge + gap, area.top()), area.max)]
+}
+
 impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -1038,7 +1056,27 @@ impl App {
             let search_w = (ui.available_width() * 0.27).clamp(200.0, 320.0);
             let addr_w = ui.available_width() - search_w - 8.0;
             let (addr_rect, _) = ui.allocate_exact_size(vec2(addr_w, 36.0), Sense::hover());
-            self.address_bar(ui, addr_rect, actions);
+            if let Some(panes) = self.panes() {
+                let active = self.active;
+                let areas = pane_addresses(addr_rect, self.settings.pane_split);
+                for (side, tab) in panes.into_iter().enumerate() {
+                    let rect = areas[side];
+                    let mine = tab == active;
+                    self.active = tab;
+                    let mut own = Vec::new();
+                    let mut bar = ui.new_child(UiBuilder::new().id_salt(("pane-path", side)).max_rect(rect));
+                    self.address_bar(&mut bar, rect, mine, &mut own);
+                    self.active = active;
+                    if mine {
+                        ui.painter().rect_stroke(rect, rad(10), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+                    } else if !own.is_empty() || (ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.primary_pressed())) {
+                        actions.push(Action::FocusPane(tab));
+                    }
+                    actions.append(&mut own);
+                }
+            } else {
+                self.address_bar(ui, addr_rect, true, actions);
+            }
             ui.add_space(8.0);
             let (search_rect, _) = ui.allocate_exact_size(vec2(search_w, 36.0), Sense::hover());
             self.search_box(ui, search_rect, actions);
@@ -1049,9 +1087,9 @@ impl App {
         self.drives.iter().find(|d| d.path == root).map(|d| d.title())
     }
 
-    fn address_bar(&mut self, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
+    fn address_bar(&mut self, ui: &mut Ui, rect: Rect, active: bool, actions: &mut Vec<Action>) {
         let pal = self.pal;
-        let editing = self.addr_edit.is_some();
+        let editing = active && self.addr_edit.is_some();
         ui.painter().rect(rect, rad(10), pal.field, Stroke::new(1.0, if editing { pal.accent } else { pal.border }), StrokeKind::Inside);
         if editing {
             let id = Id::new("address-edit");
@@ -1103,7 +1141,7 @@ impl App {
             }
             return;
         }
-        let bg = ui.interact(rect, Id::new("address-bg"), reach::TAP);
+        let bg = ui.interact(rect, ui.make_persistent_id("address-bg"), reach::TAP);
         if bg.clicked() {
             actions.push(Action::EditAddress);
         }
@@ -1135,7 +1173,7 @@ impl App {
         let avail = inner.width() - 10.0;
         let mut first = 0;
         let mut total: f32 = widths.iter().sum();
-        while total > avail && first + 1 < segs.len() {
+        while total + if first > 0 { 22.0 } else { 0.0 } > avail && first + 1 < segs.len() {
             total -= widths[first];
             first += 1;
         }
@@ -1149,12 +1187,18 @@ impl App {
         for (i, (label, path)) in segs.iter().enumerate().skip(first) {
             let is_last = i == last;
             let col = if is_last { pal.text } else { pal.text_dim };
-            let g = elided(&p, label, font.clone(), col, 220.0);
+            let g = elided(&p, label, font.clone(), col, (inner.right() - x - 36.0).clamp(8., 220.));
             let r = Rect::from_min_size(pos2(x, inner.top()), vec2(g.size().x + 16.0, inner.height()));
-            let resp = ui.interact(r, Id::new(("crumb", i, path)), Sense::click()).say(Wt::Button, format!("Папка {label}"));
+            let resp = ui.interact(r, ui.make_persistent_id(("crumb", i, path)), Sense::click()).say(Wt::Button, format!("Папка {label}"));
             let fill = if is_last { pal.hover } else { hover_fill(ui, resp.id, resp.hovered(), &pal) };
             p.rect_filled(r, rad(7), fill);
             p.galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, col);
+            if is_last && !virtual_view && resp.clicked() {
+                actions.push(Action::EditAddress);
+            }
+            if is_last {
+                resp.clone().on_hover_text(if path.as_os_str().is_empty() { label.clone() } else { path.display().to_string() });
+            }
             if resp.clicked() && !(is_last && !virtual_view) {
                 if path.as_os_str().is_empty() && segs[0].0 == "Этот компьютер" {
                     actions.push(Action::Home)
@@ -1173,7 +1217,7 @@ impl App {
                 break;
             }
             let cr = Rect::from_min_size(pos2(x, inner.top()), vec2(20.0, inner.height()));
-            let cresp = ui.interact(cr, Id::new(("crumb-chev", i, path)), Sense::click());
+            let cresp = ui.interact(cr, ui.make_persistent_id(("crumb-chev", i, path)), Sense::click());
             let cresp = cresp.say(Wt::Button, format!("Папки внутри «{label}»"));
             reach::opens_menu(&cresp);
             p.rect_filled(cr, rad(6), hover_fill(ui, cresp.id, cresp.hovered(), &pal));
@@ -1616,7 +1660,21 @@ impl App {
         if tw > 18.0 {
             let g = elided(&p, &title, semibold(if compact { 16.0 } else { 24.0 }), pal.text, tw);
             p.galley(pos2(text_x, top.top() + if compact { -1.0 } else { 2.0 }), g, pal.text);
-            let g2 = elided(&p, &stats, FontId::proportional(13.0), pal.text_dim, tw);
+            let font = FontId::proportional(13.);
+            let mut g2 = elided(&p, &stats, font.clone(), pal.text_dim, tw);
+            if g2.elided {
+                // На узкой панели убираем целые поля справа, а не половину даты.
+                let mut short = stats.as_str();
+                while let Some((head, _)) = short.rsplit_once(" · ") {
+                    short = head;
+                    g2 = elided(&p, short, font.clone(), pal.text_dim, tw);
+                    if !g2.elided {
+                        break;
+                    }
+                }
+                let info = Rect::from_min_max(pos2(text_x, top.top()), pos2(text_x + tw, top.bottom()));
+                ui.interact(info, ui.make_persistent_id("folder-summary"), Sense::hover()).on_hover_text(format!("{title}\n{stats}"));
+            }
             p.galley(pos2(text_x, top.top() + if compact { 19.0 } else { 34.0 }), g2, pal.text_dim);
         }
 
@@ -1924,6 +1982,7 @@ impl App {
             {
                 actions.push(Action::SelectSameType(e.ext.clone()));
             }
+            menu_sep(ui, &pal);
             if menu_item(ui, &pal, Some(glyph::DELETE), "Удалить навсегда", "Shift+Del", !read_only) {
                 actions.push(Action::Delete { paths: targets.clone(), permanent: true });
             }
@@ -3391,53 +3450,55 @@ impl App {
                 ui.label(RichText::new("Выберите файл, чтобы увидеть сведения").color(pal.text_faint));
                 return;
             };
-            // Превью.
-            // Лист PDF высокий: в обычной рамке текст не разобрать.
-            let ph = if e.is_dir || matches!(self.preview_for(&e), Preview::Text(..) | Preview::Markdown(..)) {
-                78.0
-            } else if crate::thumbs::is_paged(&e) && !matches!(e.kind, FileKind::Presentation) {
-                300.0
-            } else {
-                180.0
-            };
-            let icon_size = (ph - 20.0_f32).min(110.0);
-            let (r, _) = ui.allocate_exact_size(vec2(w, ph), Sense::hover());
-            let mut drawn = false;
-            if let Some(src) = crate::thumbs::source_for(&e) {
-                let icon = src == crate::thumbs::Src::ShellIcon;
-                if let Some((tex, fade)) = self.thumbs.borrow_mut().get(&e, if icon { 256 } else { 640 }, src) {
-                    let s = tex.size_vec2();
-                    let k = if icon { (icon_size / s.x.max(s.y)).min(2.0) } else { (w / s.x).min(ph / s.y).min(1.0) };
-                    let rr = Rect::from_center_size(r.center(), s * k);
-                    if icon {
-                        ui.painter().rect_filled(r, rad(12), pal.card);
-                    }
-                    let mut p = ui.painter().clone();
-                    p.multiply_opacity(fade);
-                    p.image(tex.id(), rr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    if fade < 1.0 {
-                        ui.ctx().request_repaint();
-                    }
-                    drawn = true;
-                }
-            }
-            if !drawn {
-                ui.painter().rect_filled(r, rad(12), pal.card);
-                paint_entry_icon(ui.painter(), Rect::from_center_size(r.center(), vec2(icon_size, icon_size)), e.kind, &e.ext, true);
-            }
             let pv = self.preview_for(&e).clone();
-            if let Preview::Image { w: iw, h: ih } = pv {
-                let badge = format!("{iw} × {ih}");
-                let gl = ui.painter().layout_no_wrap(badge.clone(), semibold(11.0), Color32::WHITE);
-                // Держим метку внутри самой картинки, а не рамки превью.
-                let k = (r.width() / iw.max(1) as f32).min(r.height() / ih.max(1) as f32).min(1.0);
-                let shown = Rect::from_center_size(r.center(), vec2(iw as f32 * k, ih as f32 * k));
-                let origin = if shown.width() > 120.0 && shown.height() > 50.0 { shown.min } else { r.min };
-                let br = Rect::from_min_size(origin + vec2(8.0, 8.0), gl.size() + vec2(12.0, 6.0));
-                ui.painter().rect_filled(br, rad(5), Color32::from_black_alpha(140));
-                ui.painter().galley(br.min + vec2(6.0, 3.0), gl, Color32::WHITE);
+            let text_preview = matches!(pv, Preview::Text(..) | Preview::Markdown(..));
+            if !text_preview {
+                // Лист PDF высокий: в обычной рамке текст не разобрать.
+                let ph = if e.is_dir {
+                    78.0
+                } else if crate::thumbs::is_paged(&e) && !matches!(e.kind, FileKind::Presentation) {
+                    300.0
+                } else {
+                    180.0
+                };
+                let icon_size = (ph - 20.0_f32).min(110.0);
+                let (r, _) = ui.allocate_exact_size(vec2(w, ph), Sense::hover());
+                let mut drawn = false;
+                if let Some(src) = crate::thumbs::source_for(&e) {
+                    let icon = src == crate::thumbs::Src::ShellIcon;
+                    if let Some((tex, fade)) = self.thumbs.borrow_mut().get(&e, if icon { 256 } else { 640 }, src) {
+                        let s = tex.size_vec2();
+                        let k = if icon { (icon_size / s.x.max(s.y)).min(2.0) } else { (w / s.x).min(ph / s.y).min(1.0) };
+                        let rr = Rect::from_center_size(r.center(), s * k);
+                        if icon {
+                            ui.painter().rect_filled(r, rad(12), pal.card);
+                        }
+                        let mut p = ui.painter().clone();
+                        p.multiply_opacity(fade);
+                        p.image(tex.id(), rr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        if fade < 1.0 {
+                            ui.ctx().request_repaint();
+                        }
+                        drawn = true;
+                    }
+                }
+                if !drawn {
+                    ui.painter().rect_filled(r, rad(12), pal.card);
+                    paint_entry_icon(ui.painter(), Rect::from_center_size(r.center(), vec2(icon_size, icon_size)), e.kind, &e.ext, true);
+                }
+                if let Preview::Image { w: iw, h: ih } = pv {
+                    let badge = format!("{iw} × {ih}");
+                    let gl = ui.painter().layout_no_wrap(badge.clone(), semibold(11.0), Color32::WHITE);
+                    // Держим метку внутри самой картинки, а не рамки превью.
+                    let k = (r.width() / iw.max(1) as f32).min(r.height() / ih.max(1) as f32).min(1.0);
+                    let shown = Rect::from_center_size(r.center(), vec2(iw as f32 * k, ih as f32 * k));
+                    let origin = if shown.width() > 120.0 && shown.height() > 50.0 { shown.min } else { r.min };
+                    let br = Rect::from_min_size(origin + vec2(8.0, 8.0), gl.size() + vec2(12.0, 6.0));
+                    ui.painter().rect_filled(br, rad(5), Color32::from_black_alpha(140));
+                    ui.painter().galley(br.min + vec2(6.0, 3.0), gl, Color32::WHITE);
+                }
+                ui.add_space(12.0);
             }
-            ui.add_space(12.0);
             ui.add(
                 egui::Label::new(RichText::new(if e.is_dir { self.folder_title(&e.path) } else { e.name.clone() }).font(semibold(17.0)))
                     .wrap(),
@@ -3469,6 +3530,37 @@ impl App {
                     });
                 }
             });
+            if let Preview::Markdown(_, doc, _) = &pv {
+                ui.add_space(12.0);
+                Frame::NONE
+                    .fill(pal.content)
+                    .stroke(Stroke::new(1.0, pal.divider))
+                    .corner_radius(rad(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ScrollArea::vertical().id_salt(("md-prev", &e.path)).max_height(420.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.markdown(ui, &e.path, doc, md::Look::SIDE, actions);
+                        });
+                    });
+            }
+            if let Preview::Text(s, _) = &pv {
+                ui.add_space(12.0);
+                // В узкой панели хватает начала; целиком — в быстром просмотре.
+                let s = &s[..s.floor_char_boundary(24 << 10)];
+                Frame::NONE
+                    .fill(pal.content)
+                    .stroke(Stroke::new(1.0, pal.divider))
+                    .corner_radius(rad(10))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ScrollArea::both().id_salt(("text-prev", &e.path)).max_height(380.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(s).monospace().size(13.0).color(pal.text)).extend());
+                        });
+                    });
+            }
             ui.add_space(12.0);
             Frame::NONE
                 .fill(pal.card)
@@ -3568,37 +3660,6 @@ impl App {
                         }
                     }
                 });
-            if let Preview::Markdown(_, doc, _) = &pv {
-                ui.add_space(12.0);
-                Frame::NONE
-                    .fill(pal.content)
-                    .stroke(Stroke::new(1.0, pal.divider))
-                    .corner_radius(rad(10))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ScrollArea::vertical().id_salt(("md-prev", &e.path)).max_height(420.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            self.markdown(ui, &e.path, doc, md::Look::SIDE, actions);
-                        });
-                    });
-            }
-            if let Preview::Text(s, _) = &pv {
-                ui.add_space(12.0);
-                // В узкой панели хватает начала; целиком — в быстром просмотре.
-                let s = &s[..s.floor_char_boundary(24 << 10)];
-                Frame::NONE
-                    .fill(pal.content)
-                    .stroke(Stroke::new(1.0, pal.divider))
-                    .corner_radius(rad(10))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ScrollArea::both().id_salt("text-prev").max_height(320.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(s).monospace().size(12.0).color(pal.text_dim)).extend());
-                        });
-                    });
-            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 // Для уже открытой папки «Открыть» бессмысленно — оставляем только «Свойства».
@@ -4669,5 +4730,23 @@ mod tests {
         let a = short_mid("Добавить к \"Отчёт 24 страницы и приложения.7z\"", 32);
         assert!(a.ends_with(".7z\"") && a.starts_with("Добавить к") && a.chars().count() <= 32, "{a}");
         assert_eq!(short_mid("CRC SHA", 32), "CRC SHA");
+    }
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::*;
+    #[test]
+    fn addresses_fit_without_overlap() {
+        for width in [245., 308., 540., 1200., 2100.] {
+            for ratio in [0.25, 0.5, 0.75, f32::NAN] {
+                let rect = Rect::from_min_size(pos2(200., 6.), vec2(width, 36.));
+                let [a, b] = pane_addresses(rect, ratio);
+                assert_eq!(a.left(), rect.left());
+                assert_eq!(b.right(), rect.right());
+                assert_eq!(b.left() - a.right(), 8.);
+                assert!(a.width().min(b.width()) >= ((width - 8.) / 2.).min(150.));
+            }
+        }
     }
 }

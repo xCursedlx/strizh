@@ -8,7 +8,7 @@ ManifestDPIAware true
 ; APP_NAME — для папок и реестра, APP_TITLE — для людей.
 !define APP_NAME "Strizh"
 !define APP_TITLE "Стриж"
-!define APP_VERSION "4.7.0"
+!define APP_VERSION "4.8.0"
 !define APP_PUBLISHER "Стриж"
 !define APP_EXE "Strizh.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
