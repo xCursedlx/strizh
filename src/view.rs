@@ -38,6 +38,25 @@ use egui::WidgetType as Wt;
 use reach::Say;
 
 use crate::look::Interface;
+#[derive(Clone, Copy)]
+struct Navigation {
+    height: f32,
+    tab_max: f32,
+    padding: i8,
+    place: f32,
+    tree: f32,
+    gap: f32,
+}
+impl Interface {
+    fn navigation(self) -> Navigation {
+        match self {
+            Self::Personal => Navigation { height: 36., tab_max: 230., padding: 9, place: 31., tree: 28., gap: 8. },
+            Self::Fluent => Navigation { height: 40., tab_max: 246., padding: 9, place: 36., tree: 32., gap: 8. },
+            Self::Minimal => Navigation { height: 30., tab_max: 172., padding: 4, place: 26., tree: 24., gap: 4. },
+            Self::Pro => Navigation { height: 34., tab_max: 206., padding: 6, place: 30., tree: 27., gap: 5. },
+        }
+    }
+}
 impl Palette {
     fn menu_height(&self) -> f32 {
         match self.interface {
@@ -145,11 +164,21 @@ fn keyed(tip: &str) -> String {
 }
 
 fn icon_button(ui: &mut Ui, pal: &Palette, g: char, tip: &str, enabled: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 34.0), if enabled { Sense::click() } else { reach::TAP });
+    icon_control(ui, pal, g, tip, enabled, Interface::Personal)
+}
+fn nav_button(ui: &mut Ui, pal: &Palette, g: char, tip: &str, enabled: bool) -> Response {
+    icon_control(ui, pal, g, tip, enabled, pal.interface)
+}
+fn icon_control(ui: &mut Ui, pal: &Palette, g: char, tip: &str, enabled: bool, mode: Interface) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(mode.navigation().height, mode.navigation().height - 2.),
+        if enabled { Sense::click() } else { reach::TAP },
+    );
     let resp = resp.say(Wt::Button, if enabled { keyed(tip) } else { format!("{} недоступно", keyed(tip)) });
     let p = ui.painter();
     if enabled {
         let fill = if resp.is_pointer_button_down_on() { pal.pressed } else { hover_fill(ui, resp.id, resp.hovered(), pal) };
+        let fill = if mode == Interface::Fluent && !resp.hovered() && !resp.has_focus() { pal.field } else { fill };
         p.rect_filled(rect, rad(8), fill);
     }
     let col = if enabled { pal.text } else { pal.text_faint.gamma_multiply(0.55) };
@@ -159,11 +188,19 @@ fn icon_button(ui: &mut Ui, pal: &Palette, g: char, tip: &str, enabled: bool) ->
 }
 
 fn text_button(ui: &mut Ui, pal: &Palette, g: Option<char>, label: &str, dropdown: bool, primary: bool) -> Response {
+    button_body(ui, pal, g, label, dropdown, primary, 36.)
+}
+
+fn folder_button(ui: &mut Ui, pal: &Palette, g: Option<char>, label: &str, dropdown: bool, primary: bool) -> Response {
+    button_body(ui, pal, g, label, dropdown, primary, pal.interface.navigation().height)
+}
+
+fn button_body(ui: &mut Ui, pal: &Palette, g: Option<char>, label: &str, dropdown: bool, primary: bool, height: f32) -> Response {
     let font = if primary { semibold(14.0) } else { FontId::proportional(14.0) };
     let fg = if primary { pal.on_accent } else { pal.text };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
     let w = 12.0 + g.map_or(0.0, |_| 24.0) + galley.size().x + if dropdown { 22.0 } else { 0.0 } + 12.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     let row = row_title(ui);
     let resp = resp.say(Wt::Button, if row.is_empty() { label.to_string() } else { format!("{row}: {label}") });
     let p = ui.painter();
@@ -682,6 +719,12 @@ type Activity = (String, String, history::ActKind, Option<u64>);
 
 /// Два адреса помещаются в прежнюю строку навигации. Даже при сильном
 /// смещении разделителя у короткого поля остаётся место для ввода.
+fn navigation_widths(width: f32) -> (f32, f32) {
+    // Отступ между полями и два интервала горизонтальной раскладки.
+    let available = (width - 12.).max(1.);
+    let search = (available * 0.27).clamp(150., 320.).min(available * 0.46);
+    (available - search, search)
+}
 fn pane_addresses(area: Rect, ratio: f32) -> [Rect; 2] {
     let gap = 8.0;
     let available = (area.width() - gap).max(0.);
@@ -713,20 +756,29 @@ impl App {
             paint_cover(ui.painter(), t, ctx.content_rect());
         }
         let look = self.settings.look.clone();
+        let nav = pal.interface.navigation();
         Panel::top("tabs")
-            .exact_size(44.0)
+            .exact_size(nav.height + 8.)
             .show_separator_line(false)
             .frame(Frame::NONE.fill(veil(pal.chrome, under_all)).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 0 }))
             .show(ui, |ui| self.tab_strip(ui, &mut actions));
 
         Panel::top("nav")
             .show_separator_line(false)
-            .frame(Frame::NONE.fill(veil(pal.window, under_all)).inner_margin(Margin { left: 10, right: 12, top: 9, bottom: 9 }))
+            .frame(Frame::NONE.fill(veil(pal.window, under_all)).inner_margin(Margin {
+                left: 10,
+                right: 12,
+                top: nav.padding,
+                bottom: nav.padding,
+            }))
             .show(ui, |ui| {
                 self.nav_bar(ui, &mut actions);
                 let r = ui.max_rect();
                 ui.painter().line_segment(
-                    [pos2(r.left() - 10.0, r.bottom() + 9.0), pos2(r.right() + 12.0, r.bottom() + 9.0)],
+                    [
+                        pos2(r.left() - 10.0, r.bottom() + f32::from(nav.padding)),
+                        pos2(r.right() + 12.0, r.bottom() + f32::from(nav.padding)),
+                    ],
                     Stroke::new(1.0, pal.divider),
                 );
             });
@@ -911,17 +963,18 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let n = self.tabs.len();
-            let avail = ui.available_width() - 44.0;
-            let target_w = (avail / n as f32).clamp(110.0, 230.0);
+            let nav = pal.interface.navigation();
+            let avail = (ui.available_width() - nav.height - 8.).max(1.);
+            let target_w = ((avail + 2.) / n as f32 - 2.).clamp(110.0, nav.tab_max);
             let mut animating = false;
             // Вкладок больше, чем помещается: полоса прокручивается колесом, а открытая вкладка всегда видна.
             let cur = self.tab().id;
             let seen = Id::new("tab-seen");
-            let since = match ctx.data(|d| d.get_temp::<(u64, Instant)>(seen)) {
-                Some((id, at)) if id == cur => at,
+            let since = match ctx.data(|d| d.get_temp::<(u64, Interface, Instant)>(seen)) {
+                Some((id, mode, at)) if id == cur && mode == pal.interface => at,
                 _ => {
                     let now = Instant::now();
-                    ctx.data_mut(|d| d.insert_temp(seen, (cur, now)));
+                    ctx.data_mut(|d| d.insert_temp(seen, (cur, pal.interface, now)));
                     now
                 }
             };
@@ -936,7 +989,7 @@ impl App {
                         let grow = anim::progress(t.opened_at, 0.0, 160.0);
                         animating |= grow < 1.0;
                         let w = anim::value(&ctx, Id::new(("tab-w", t.id)), target_w, 0.16) * grow;
-                        let (rect, resp) = ui.allocate_exact_size(vec2(w.max(1.0), 36.0), Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(vec2(w.max(1.0), nav.height), Sense::click());
                         if w < 30.0 {
                             continue;
                         }
@@ -953,7 +1006,25 @@ impl App {
                         // Наведение — по месту, а не по отклику: над крестиком сама вкладка «не наведена», и он бы мерцал.
                         let hovered = ui.rect_contains_pointer(rect) && self.drag.is_none();
                         if active {
-                            p.rect_filled(rect, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, pal.window);
+                            match pal.interface {
+                                Interface::Fluent => {
+                                    p.rect_filled(rect.shrink2(vec2(1., 2.)), rad(12), pal.selection);
+                                }
+                                Interface::Minimal => {
+                                    p.rect_filled(
+                                        Rect::from_min_size(rect.left_bottom() + vec2(6., -2.), vec2(w - 12., 2.)),
+                                        rad(1),
+                                        pal.accent,
+                                    );
+                                }
+                                Interface::Pro => {
+                                    p.rect_filled(rect, rad(4), pal.window);
+                                    p.rect_filled(Rect::from_min_size(rect.min, vec2(w, 3.)), rad(1), pal.accent);
+                                }
+                                Interface::Personal => {
+                                    p.rect_filled(rect, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, pal.window);
+                                }
+                            }
                         } else {
                             p.rect_filled(
                                 rect.shrink2(vec2(2.0, 4.0)).translate(vec2(0.0, -2.0)),
@@ -980,10 +1051,16 @@ impl App {
                         } else {
                             self.place_icon(&p, icon_rect, &t.path);
                         }
-                        let show_close = active || hovered;
+                        let show_close = w >= 82. && (active || hovered);
                         let text_w = w - 40.0 - if show_close { 30.0 } else { 8.0 };
                         let col = if active { pal.text } else { pal.text_dim };
-                        let g = elided(&p, &self.tab_title(t), FontId::proportional(13.0), col, text_w);
+                        let g = elided(
+                            &p,
+                            &self.tab_title(t),
+                            if active && pal.interface != Interface::Personal { semibold(13.) } else { FontId::proportional(13.0) },
+                            col,
+                            text_w.max(1.),
+                        );
                         p.galley(pos2(rect.left() + 36.0, cy - g.size().y / 2.0), g, col);
                         if show_close {
                             let cr = Rect::from_center_size(pos2(rect.right() - 18.0, cy), vec2(24.0, 24.0));
@@ -1033,7 +1110,7 @@ impl App {
                 ctx.request_repaint();
             }
             ui.add_space(4.0);
-            if icon_button(ui, &pal, glyph::ADD, "Новая вкладка (Ctrl+T)", true).clicked() {
+            if nav_button(ui, &pal, glyph::ADD, "Новая вкладка (Ctrl+T)", true).clicked() {
                 actions.push(Action::NewTab);
             }
         });
@@ -1047,11 +1124,11 @@ impl App {
             ui.spacing_mut().item_spacing.x = 2.0;
             let t = self.tab();
             let (can_back, can_fwd, can_up) = (!t.back.is_empty(), !t.fwd.is_empty(), !t.is_home());
-            let back = icon_button(ui, &pal, glyph::BACK, "Назад (Alt+←). Правая кнопка — список", can_back);
+            let back = nav_button(ui, &pal, glyph::BACK, "Назад (Alt+←). Правая кнопка — список", can_back);
             if back.clicked() {
                 actions.push(Action::Back);
             }
-            let fwd = icon_button(ui, &pal, glyph::FORWARD, "Вперёд (Alt+→). Правая кнопка — список", can_fwd);
+            let fwd = nav_button(ui, &pal, glyph::FORWARD, "Вперёд (Alt+→). Правая кнопка — список", can_fwd);
             if fwd.clicked() {
                 actions.push(Action::Forward);
             }
@@ -1076,21 +1153,21 @@ impl App {
                     }
                 });
             }
-            if icon_button(ui, &pal, glyph::UP, "Вверх (Alt+↑)", can_up).clicked() {
+            if nav_button(ui, &pal, glyph::UP, "Вверх (Alt+↑)", can_up).clicked() {
                 actions.push(Action::NavigateUp);
             }
-            let again = icon_button(ui, &pal, glyph::REFRESH, "Обновить (F5)", true);
+            let again = nav_button(ui, &pal, glyph::REFRESH, "Обновить (F5)", true);
             reach::zone(ui.ctx(), "head", ui.max_rect(), if can_back { back.id } else { again.id });
             if again.clicked() {
                 actions.push(Action::Refresh);
             }
-            if icon_button(ui, &pal, glyph::RECENT, "История (Ctrl+Shift+H)", true).clicked() {
+            if nav_button(ui, &pal, glyph::RECENT, "История (Ctrl+Shift+H)", true).clicked() {
                 actions.push(Action::OpenJournal(crate::app::JournalTab::Folders));
             }
             ui.add_space(6.0);
-            let search_w = (ui.available_width() * 0.27).clamp(200.0, 320.0);
-            let addr_w = ui.available_width() - search_w - 8.0;
-            let (addr_rect, _) = ui.allocate_exact_size(vec2(addr_w, 36.0), Sense::hover());
+            let nav = pal.interface.navigation();
+            let (addr_w, search_w) = navigation_widths(ui.available_width());
+            let (addr_rect, _) = ui.allocate_exact_size(vec2(addr_w, nav.height), Sense::hover());
             if let Some(panes) = self.panes() {
                 let active = self.active;
                 let areas = pane_addresses(addr_rect, self.settings.pane_split);
@@ -1113,7 +1190,7 @@ impl App {
                 self.address_bar(ui, addr_rect, true, actions);
             }
             ui.add_space(8.0);
-            let (search_rect, _) = ui.allocate_exact_size(vec2(search_w, 36.0), Sense::hover());
+            let (search_rect, _) = ui.allocate_exact_size(vec2(search_w, nav.height), Sense::hover());
             self.search_box(ui, search_rect, actions);
         });
     }
@@ -1176,13 +1253,31 @@ impl App {
             }
             return;
         }
+        let t = self.tab();
+        let mut rect = rect;
+        if pal.interface == Interface::Pro
+            && rect.width() >= 182.
+            && !t.is_home()
+            && !t.is_bin()
+            && !t.in_archive
+            && !t.path.as_os_str().is_empty()
+        {
+            let copy = Rect::from_center_size(rect.right_center() - vec2(17., 0.), vec2(28., 28.));
+            let resp =
+                ui.interact(copy, ui.make_persistent_id("copy-folder-path"), Sense::click()).say(Wt::Button, "Копировать путь папки");
+            ui.painter().rect_filled(copy, rad(5), hover_fill(ui, resp.id, resp.hovered(), &pal));
+            paint_glyph(ui.painter(), copy.center(), glyph::COPY, 14., pal.text_dim);
+            if resp.on_hover_text(format!("Копировать путь папки\n{}", t.path.display())).clicked() {
+                actions.push(Action::CopyPath(vec![t.path.clone()]));
+            }
+            rect.max.x = copy.left() - 2.;
+        }
         let bg = ui.interact(rect, ui.make_persistent_id("address-bg"), reach::TAP);
         if bg.clicked() {
             actions.push(Action::EditAddress);
         }
         bg.on_hover_cursor(CursorIcon::Text);
 
-        let t = self.tab();
         let mut segs: Vec<(String, PathBuf)> = vec![("Этот компьютер".into(), PathBuf::new())];
         if t.is_bin() {
             segs.push(("Корзина".into(), t.path.clone()));
@@ -1221,11 +1316,21 @@ impl App {
         let last = segs.len() - 1;
         for (i, (label, path)) in segs.iter().enumerate().skip(first) {
             let is_last = i == last;
-            let col = if is_last { pal.text } else { pal.text_dim };
+            let col = if is_last && pal.interface == Interface::Pro {
+                pal.accent
+            } else if is_last {
+                pal.text
+            } else {
+                pal.text_dim
+            };
             let g = elided(&p, label, font.clone(), col, (inner.right() - x - 36.0).clamp(8., 220.));
             let r = Rect::from_min_size(pos2(x, inner.top()), vec2(g.size().x + 16.0, inner.height()));
             let resp = ui.interact(r, ui.make_persistent_id(("crumb", i, path)), Sense::click()).say(Wt::Button, format!("Папка {label}"));
-            let fill = if is_last { pal.hover } else { hover_fill(ui, resp.id, resp.hovered(), &pal) };
+            let fill = match (is_last, pal.interface) {
+                (true, Interface::Fluent) => pal.selection,
+                (true, Interface::Personal) => pal.hover,
+                _ => hover_fill(ui, resp.id, resp.hovered(), &pal),
+            };
             p.rect_filled(r, rad(7), fill);
             p.galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, col);
             if is_last && !virtual_view && resp.clicked() {
@@ -1375,7 +1480,7 @@ impl App {
         paint_icon: impl FnOnce(&Painter, Rect),
     ) -> Response {
         let pal = self.pal;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 31.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), pal.interface.navigation().place), Sense::hover());
         let resp = ui.interact(rect, id, Sense::click());
         let resp = resp.say_on(Wt::ListBoxOption, active, count.map_or(label.to_string(), |n| format!("{label}, {n}")));
         let p = ui.painter();
@@ -1385,7 +1490,13 @@ impl App {
         if self.drag.is_some() && drop_path.is_some() && ui.rect_contains_pointer(rect) {
             p.rect_stroke(rect, rad(8), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
         }
-        paint_icon(p, Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(23.0, 23.0)));
+        let size = match pal.interface {
+            Interface::Minimal => 18.,
+            Interface::Fluent => 26.,
+            Interface::Pro => 20.,
+            _ => 23.,
+        };
+        paint_icon(p, Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), egui::Vec2::splat(size)));
         let cw = if let Some(c) = count {
             let txt = if c >= 1000 { format!("{},{} тыс.", c / 1000, (c % 1000) / 100) } else { c.to_string() };
             let r =
@@ -1394,7 +1505,8 @@ impl App {
         } else {
             0.0
         };
-        let g = elided(p, label, FontId::proportional(14.0), pal.text, rect.width() - 50.0 - cw);
+        let font = if active && pal.interface != Interface::Personal { semibold(14.) } else { FontId::proportional(14.) };
+        let g = elided(p, label, font, pal.text, rect.width() - 50.0 - cw);
         p.galley(pos2(rect.left() + 42.0, rect.center().y - g.size().y / 2.0), g, pal.text);
         resp
     }
@@ -1587,15 +1699,17 @@ impl App {
                 .max_rect(Rect::from_min_max(pos2(top.right() - 420.0, top.center().y - 18.0), pos2(top.right(), top.center().y + 18.0)))
                 .layout(egui::Layout::right_to_left(Align::Center)),
         );
-        bx.spacing_mut().item_spacing.x = 8.0;
+        bx.spacing_mut().item_spacing.x = pal.interface.navigation().gap;
         // У корзины кнопки длиннее: название важнее подписей на них.
-        let tight = top.width() < if t_bin { 800.0 } else { 640.0 };
+        let minimal = pal.interface == Interface::Minimal;
+        let pro = pal.interface == Interface::Pro;
+        let tight = minimal || top.width() < if t_bin { 800.0 } else { 640.0 };
         // В совсем узкой панели остаётся место только под «Создать».
         let tiny = top.width() < 380.0;
         let (in_archive, broken) = (t.in_archive, t.error.is_some());
         if in_archive
             && !broken
-            && text_button(&mut bx, &pal, Some(glyph::PACKAGE), "Извлечь всё", false, true)
+            && folder_button(&mut bx, &pal, Some(glyph::PACKAGE), "Извлечь всё", false, true)
                 .on_hover_text("Распаковать архив в папку рядом с ним")
                 .clicked()
             && let Some((zip, _)) = crate::archive::split_virtual(&cur)
@@ -1603,13 +1717,15 @@ impl App {
             actions.push(Action::ExtractDialog(zip));
         }
         if t_bin && has_files {
-            if text_button(&mut bx, &pal, Some(glyph::DELETE), if tight { "" } else { "Очистить" }, false, false)
+            if folder_button(&mut bx, &pal, Some(glyph::DELETE), if tight { "" } else { "Очистить" }, false, false)
+                .say(Wt::Button, "Очистить корзину")
                 .on_hover_text("Удалить всё из корзины навсегда")
                 .clicked()
             {
                 actions.push(Action::EmptyBin);
             }
-            if text_button(&mut bx, &pal, Some(glyph::RECENT), if tight { "" } else { "Восстановить всё" }, false, true)
+            if folder_button(&mut bx, &pal, Some(glyph::RECENT), if tight { "" } else { "Восстановить всё" }, false, true)
+                .say(Wt::Button, "Восстановить всё")
                 .on_hover_text("Вернуть всё на прежние места")
                 .clicked()
             {
@@ -1619,7 +1735,18 @@ impl App {
         let create = if !is_folder {
             None
         } else {
-            Some(text_button(&mut bx, &pal, Some(glyph::ADD), if tight { "" } else { "Создать" }, true, true).say(Wt::Button, "Создать"))
+            Some(
+                folder_button(
+                    &mut bx,
+                    &pal,
+                    Some(glyph::ADD),
+                    if tight && !(minimal && top.width() > 510.) { "" } else { "Создать" },
+                    true,
+                    true,
+                )
+                .say(Wt::Button, "Создать")
+                .on_hover_text("Создать"),
+            )
         };
         if let Some(create) = create {
             dropdown(&bx, &create, &pal, |ui| {
@@ -1639,14 +1766,14 @@ impl App {
             // Вид: рисунок текущей раскладки и её название.
             let now = crate::app::preset_of(self.settings.view, self.settings.look.tile);
             let name = crate::app::PRESETS[now].name.split(' ').next().unwrap_or_default();
-            let vr = text_button(&mut bx, &pal, Some(' '), if tight || top.width() < 700.0 { "" } else { name }, true, false);
+            let vr = folder_button(&mut bx, &pal, Some(' '), if tight || top.width() < 700.0 { "" } else { name }, true, false);
             paint_view(bx.painter(), pos2(vr.rect.left() + 20.0, vr.rect.center().y), now, pal.text);
             let tip = format!("Вид: {}", crate::app::PRESETS[now].name.to_lowercase());
             let vr = vr.on_hover_text(&tip).say(Wt::Button, tip);
             dropdown(&bx, &vr, &pal, |ui| view_items(ui, &pal, self.settings.view, &self.settings.look, actions));
 
             // Стрелка направления — отдельной кнопкой: порядок меняют чаще, чем признак.
-            let (dr, dresp) = bx.allocate_exact_size(vec2(32.0, 36.0), Sense::click());
+            let (dr, dresp) = bx.allocate_exact_size(vec2(32.0, pal.interface.navigation().height), Sense::click());
             bx.painter().rect(
                 dr,
                 rad(9),
@@ -1664,7 +1791,7 @@ impl App {
                 actions.push(Action::SetSort(SortSpec { ascending: !sort.ascending, ..sort }));
             }
             bx.add_space(-4.0);
-            let sr = text_button(&mut bx, &pal, Some(glyph::SORT), sort_label, true, false)
+            let sr = folder_button(&mut bx, &pal, Some(glyph::SORT), sort_label, true, false)
                 .on_hover_text(format!("Сортировка: {}", fs_model::order_name(sort.key, sort.ascending).to_lowercase()))
                 .say(Wt::Button, format!("Сортировка: {}", fs_model::order_name(sort.key, sort.ascending).to_lowercase()));
             dropdown(&bx, &sr, &pal, |ui| {
@@ -1673,18 +1800,26 @@ impl App {
         }
         if (is_folder || searching) && !t_bin && !tiny {
             let on = want.narrows() || want.inside;
-            let fr = text_button(&mut bx, &pal, Some(glyph::FILTER), if tight { "" } else { "Фильтр" }, true, false);
-            let fr = fr.say(Wt::Button, if on { "Фильтр, включён" } else { "Фильтр" });
+            let fr = folder_button(&mut bx, &pal, Some(glyph::FILTER), if tight { "" } else { "Фильтр" }, true, false);
+            let fr = fr.on_hover_text("Фильтр").say(Wt::Button, if on { "Фильтр, включён" } else { "Фильтр" });
             if on {
                 bx.painter().circle_filled(fr.rect.right_top() + vec2(-7.0, 7.0), 4.0, pal.accent);
             }
             dropdown(&bx, &fr, &pal, |ui| want_items(ui, &pal, want, is_folder, actions));
         }
         if is_folder
-            && top.width() > 920.0
-            && text_button(&mut bx, &pal, Some(glyph::TERMINAL), "Терминал", false, false)
-                .on_hover_text("Открыть терминал в этой папке")
-                .clicked()
+            && top.width() > if pro || minimal { 740. } else { 920. }
+            && folder_button(
+                &mut bx,
+                &pal,
+                Some(glyph::TERMINAL),
+                if minimal || top.width() < 920. { "" } else { "Терминал" },
+                false,
+                false,
+            )
+            .say(Wt::Button, "Терминал")
+            .on_hover_text("Открыть терминал в этой папке")
+            .clicked()
         {
             actions.push(Action::Terminal(cur.clone()));
         }
@@ -4934,6 +5069,21 @@ mod tests {
 #[cfg(test)]
 mod pane_tests {
     use super::*;
+    #[test]
+    fn split_navigation_fits_all_profiles() {
+        for mode in Interface::MODES {
+            let nav = mode.navigation();
+            for window in [640., 800., 980., 1440., 1920.] {
+                let free = window - 22. - 5. * (nav.height + 2.) - 8.;
+                let (addr, search) = navigation_widths(free);
+                assert!(search >= 150. && addr + search + 12. <= free + 0.01);
+                for r in pane_addresses(Rect::from_min_size(pos2(0., 0.), vec2(addr, nav.height)), 0.25) {
+                    assert!(r.width() >= 100. && r.height() >= 28.);
+                }
+            }
+        }
+    }
+
     #[test]
     fn addresses_fit_without_overlap() {
         for width in [245., 308., 540., 1200., 2100.] {

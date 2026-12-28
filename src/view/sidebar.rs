@@ -4,7 +4,6 @@
 use super::*;
 use crate::app::TreeRow;
 
-const ROW_H: f32 = 28.0;
 const DRIVE_H: f32 = 46.0;
 /// Больше строк дерево не показывает: раскрыть столько веток вручную почти невозможно.
 const TREE_LIMIT: usize = 5000;
@@ -76,8 +75,8 @@ impl App {
             ui.spacing_mut().item_spacing.y = 1.0;
             let hl = ui.painter().add(Shape::Noop);
             reach::zone(ui.ctx(), "places", ui.clip_rect(), Id::new("home"));
-            let resp =
-                self.side_item(ui, Id::new("home"), "Главная", None, home, None, |p, r| sidebar_tile(p, r, colors[0], glyph::HOME));
+            let resp = self
+                .side_item(ui, Id::new("home"), "Главная", None, home, None, |p, r| place_tile(p, &pal, r, colors[0], glyph::HOME));
             if home {
                 active_rect = Some(resp.rect);
             }
@@ -91,7 +90,7 @@ impl App {
                     let active = !home && cur == *path;
                     let count = self.counts.get(path).copied().filter(|c| *c > 0 && show);
                     let resp =
-                        self.side_item(ui, Id::new(("quick", i)), label, count, active, Some(path), |p, r| sidebar_tile(p, r, col, *g));
+                        self.side_item(ui, Id::new(("quick", i)), label, count, active, Some(path), |p, r| place_tile(p, &pal, r, col, *g));
                     if active {
                         active_rect = Some(resp.rect);
                     }
@@ -101,7 +100,7 @@ impl App {
                 let bin = PathBuf::from(crate::search::BIN);
                 let active = !home && cur == bin;
                 let resp = self.side_item(ui, Id::new("side-bin"), "Корзина", None, active, Some(&bin), |p, r| {
-                    sidebar_tile(p, r, Color32::from_rgb(0x64, 0x74, 0x8B), glyph::DELETE)
+                    place_tile(p, &pal, r, Color32::from_rgb(0x64, 0x74, 0x8B), glyph::DELETE)
                 });
                 if active {
                     active_rect = Some(resp.rect);
@@ -125,7 +124,7 @@ impl App {
                     let active = cur == *path;
                     let count = self.counts.get(path).copied().filter(|c| *c > 0 && show);
                     let resp = self.side_item(ui, Id::new(("pinned", i)), &name, count, active, Some(path), |p, r| {
-                        sidebar_tile(p, r, Color32::from_rgb(0x4F, 0x46, 0xE5), glyph::PIN)
+                        place_tile(p, &pal, r, Color32::from_rgb(0x4F, 0x46, 0xE5), glyph::PIN)
                     });
                     if active {
                         active_rect = Some(resp.rect);
@@ -277,7 +276,14 @@ impl App {
         let height = ui.available_height();
         let mut zones = Vec::new();
         let mut found: Option<Rect> = None;
-        let focus = self.tree_focus.as_ref().map(|f| f.0.clone());
+        // При смене плотности старое смещение прокрутки указывает на другую папку.
+        let mode_id = ui.make_persistent_id("tree-mode");
+        let changed = ui.data_mut(|d| {
+            let previous = d.get_temp::<Interface>(mode_id);
+            d.insert_temp(mode_id, pal.interface);
+            previous.is_some_and(|mode| mode != pal.interface)
+        });
+        let focus = self.tree_focus.as_ref().map(|f| f.0.clone()).or_else(|| changed.then(|| cur.clone()));
         {
             let rows = self.tree_rows(TREE_LIMIT);
             // С клавиатуры и для диктора дерево — один элемент, внутри ходят стрелками.
@@ -330,7 +336,7 @@ impl App {
                 let id = Id::new(("tree", rows[at].path)).accesskit_id();
                 ui.ctx().accesskit_node_builder(tid, |n| n.set_active_descendant(id));
             }
-            let h = |r: &TreeRow| if r.drive.is_some() { DRIVE_H } else { ROW_H };
+            let h = |r: &TreeRow| if r.drive.is_some() { DRIVE_H } else { pal.interface.navigation().tree };
             let total: f32 = rows.iter().map(h).sum();
             let out = ScrollArea::vertical().id_salt("side-tree").auto_shrink(false).max_height(height).show_viewport(ui, |ui, view| {
                 let w = ui.available_width();
@@ -369,7 +375,7 @@ impl App {
                 }
                 // Перешли в папку — прокручиваем дерево к ней, если её строки не видно целиком.
                 if let Some(f) = found {
-                    let margin = (view.height() * 0.2).min(ROW_H * 2.0);
+                    let margin = (view.height() * 0.2).min(pal.interface.navigation().tree * 2.0);
                     if f.top() < view.top() + margin || f.bottom() > view.bottom() - margin {
                         ui.scroll_to_rect(f.translate(vec2(origin.x, origin.y)), Some(Align::Center));
                     }
@@ -411,7 +417,7 @@ impl App {
         let indent = (deep.min(4.0) * 12.0 + (deep - 4.0).max(0.0) * 7.0).min(rect.width() - 110.0).max(0.0);
         let drive = row.drive.map(|i| &self.drives[i]);
         let line = if drive.is_some() { rect.top() + 15.0 } else { rect.center().y };
-        let chev = Rect::from_center_size(pos2(rect.left() + 10.0 + indent, line), vec2(20.0, ROW_H));
+        let chev = Rect::from_center_size(pos2(rect.left() + 10.0 + indent, line), vec2(20.0, pal.interface.navigation().tree));
         let body = Rect::from_min_max(pos2(chev.right(), rect.top()), rect.max);
         let resp = ui.interact(body, id, reach::TAP);
         let chev_resp = ui.interact(chev, id.with("chev"), reach::TAP);
@@ -470,8 +476,17 @@ impl App {
 fn highlight(ui: &Ui, slot: egui::layers::ShapeIdx, id: Id, r: Rect, origin: f32, pal: &Palette) {
     let y = origin + anim::value(ui.ctx(), id, r.top() - origin, 0.18);
     let hr = Rect::from_min_size(pos2(r.left(), y), r.size());
-    let bar = Rect::from_center_size(pos2(hr.left() + 1.5, hr.center().y), vec2(3.0, 15.0));
-    ui.painter().set(slot, Shape::Vec(vec![Shape::rect_filled(hr, rad(7), pal.selection), Shape::rect_filled(bar, rad(2), pal.accent)]));
+    let bar = Rect::from_center_size(
+        pos2(hr.left() + 1.5, hr.center().y),
+        vec2(3.0, if pal.interface == Interface::Pro { hr.height() - 4. } else { 15. }),
+    );
+    ui.painter().set(
+        slot,
+        Shape::Vec(vec![
+            Shape::rect_filled(hr, rad(7), if pal.interface == Interface::Minimal { Color32::TRANSPARENT } else { pal.selection }),
+            Shape::rect_filled(bar, rad(2), pal.accent),
+        ]),
+    );
 }
 
 fn section_title(ui: &Ui, pal: &Palette, r: Rect, resp: &Response, name: &str, open: bool) {
@@ -497,4 +512,12 @@ fn tool(ui: &Ui, pal: &Palette, row: Rect, n: usize, id: &str, tip: &str, paint:
     }
     paint(ui.painter(), r.center(), if resp.hovered() { pal.text } else { pal.text_faint });
     resp.on_hover_text(tip).clicked()
+}
+
+fn place_tile(p: &Painter, pal: &Palette, rect: Rect, color: Color32, g: char) {
+    match pal.interface {
+        Interface::Minimal => paint_glyph(p, rect.center(), g, 15., pal.text_dim),
+        Interface::Pro => paint_glyph(p, rect.center(), g, 16., mix(color, pal.text, 0.35)),
+        _ => sidebar_tile(p, rect, color, g),
+    }
 }
