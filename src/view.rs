@@ -37,6 +37,17 @@ mod tools;
 use egui::WidgetType as Wt;
 use reach::Say;
 
+use crate::look::Interface;
+impl Palette {
+    fn menu_height(&self) -> f32 {
+        match self.interface {
+            Interface::Minimal => 26.,
+            Interface::Pro => 29.,
+            Interface::Fluent => 34.,
+            Interface::Personal => 32.,
+        }
+    }
+}
 const MENU_W: f32 = 272.0;
 
 /// Нажат Enter, и он относится к окну целиком, а не к кнопке, выбранной по Tab.
@@ -190,7 +201,7 @@ fn menu_item_ex(
     bold: bool,
     dot: Option<Color32>,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, pal.menu_height()), if enabled { Sense::click() } else { Sense::hover() });
     let resp = if g == Some(glyph::CHECK) {
         resp.say_on(Wt::ListBoxOption, true, label)
     } else {
@@ -236,11 +247,17 @@ fn menu_item_ex(
 
 /// Строка значков в верхней части контекстного меню. Возвращает номер нажатого.
 fn menu_icon_row(ui: &mut Ui, pal: &Palette, items: &[(char, &str, bool)]) -> Option<usize> {
-    let (row, _) = ui.allocate_exact_size(vec2(MENU_W, 40.0), Sense::hover());
-    let w = 44.0;
+    let height = match pal.interface {
+        Interface::Fluent => 54.,
+        Interface::Minimal => 32.,
+        Interface::Pro => 48.,
+        Interface::Personal => 40.,
+    };
+    let (row, _) = ui.allocate_exact_size(vec2(MENU_W, height), Sense::hover());
+    let w = (MENU_W - 4.) / items.len() as f32 - 4.;
     let mut hit = None;
     for (i, (g, tip, enabled)) in items.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(row.left() + 4.0 + i as f32 * (w + 4.0), row.top() + 2.0), vec2(w, 36.0));
+        let r = Rect::from_min_size(pos2(row.left() + 4.0 + i as f32 * (w + 4.0), row.top() + 2.0), vec2(w, height - 4.));
         let resp = ui.interact(r, ui.id().with(("icon-row", i)), if *enabled { Sense::click() } else { Sense::hover() });
         let resp = resp.say(Wt::Button, keyed(tip));
         if *enabled {
@@ -256,8 +273,26 @@ fn menu_icon_row(ui: &mut Ui, pal: &Palette, items: &[(char, &str, bool)]) -> Op
         } else {
             pal.text
         };
-        paint_glyph(ui.painter(), r.center(), *g, 16.0, col);
-        if resp.on_hover_text(keyed(tip)).clicked() && *enabled {
+        let tip_text = keyed(tip);
+        let caption = match pal.interface {
+            Interface::Fluent => match *g {
+                glyph::CUT => "Вырезать",
+                glyph::COPY => "Копия",
+                glyph::RENAME => "Имя",
+                glyph::DELETE => "В корзину",
+                _ => "",
+            },
+            Interface::Pro => tip_text.rsplit_once('(').map_or("", |(_, key)| key.trim_end_matches(')')),
+            _ => "",
+        };
+        let mut center = r.center();
+        if !caption.is_empty() {
+            center.y -= 8.;
+            let label = elided(ui.painter(), caption, FontId::proportional(11.), col, w - 2.);
+            ui.painter().galley(pos2(r.center().x - label.size().x / 2., r.bottom() - 18.), label, col);
+        }
+        paint_glyph(ui.painter(), center, *g, 16.0, col);
+        if resp.on_hover_text(tip_text).clicked() && *enabled {
             hit = Some(i);
         }
     }
@@ -272,7 +307,7 @@ fn menu_check(ui: &mut Ui, pal: &Palette, checked: bool, label: &str, shortcut: 
 }
 
 fn menu_note(ui: &mut Ui, pal: &Palette, text: &str) {
-    let (r, _) = ui.allocate_exact_size(vec2(MENU_W, 32.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(MENU_W, pal.menu_height()), Sense::hover());
     ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.0), pal.text_faint);
 }
 
@@ -316,7 +351,7 @@ fn with_context_menu(resp: &Response, pal: &Palette, add: impl FnOnce(&mut Ui)) 
 
 /// Пункт меню с вложенным подменю (стрелка справа, открывается при наведении).
 fn submenu(ui: &mut Ui, pal: &Palette, g: Option<char>, label: &str, enabled: bool, add: impl FnOnce(&mut Ui)) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, pal.menu_height()), if enabled { Sense::click() } else { Sense::hover() });
     let resp = resp.say(Wt::Button, format!("{label}, вложенное меню"));
     if enabled {
         reach::menu_stop(&resp);
@@ -481,7 +516,7 @@ fn view_items(ui: &mut Ui, pal: &Palette, mode: ViewMode, look: &crate::look::Lo
         let on = i == now;
         let top = ui.cursor().top();
         if on {
-            let r = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(MENU_W, 32.0));
+            let r = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(MENU_W, pal.menu_height()));
             ui.painter().rect_filled(r, rad(6), pal.selection);
         }
         let hit = menu_item(ui, pal, None, v.name, v.key, true);
@@ -3084,9 +3119,16 @@ impl App {
             18..=22 => "Добрый вечер",
             _ => "Доброй ночи",
         };
-        let today = chrono::Local::now().format("%d.%m.%Y").to_string();
-        let opened_today =
-            self.settings.recent_files.iter().filter(|r| now - r.at < 86_400 && history::ago(r.at, now).contains("назад")).count();
+        let date = chrono::Local::now().date_naive();
+        let minimal = pal.interface == Interface::Minimal;
+        let pro = pal.interface == Interface::Pro;
+        let today = date.format("%d.%m.%Y").to_string();
+        let opened_today = self
+            .settings
+            .recent_files
+            .iter()
+            .filter(|r| chrono::DateTime::from_timestamp(r.at, 0).is_some_and(|d| d.with_timezone(&chrono::Local).date_naive() == date))
+            .count();
         let mut quick: Vec<(String, String, PathBuf, Color32, char)> = Vec::new();
         for r in self
             .settings
@@ -3107,180 +3149,287 @@ impl App {
                 quick.push(((*name).to_string(), p.display().to_string(), p.clone(), c, *g));
             }
         }
-        let files: Vec<(Entry, String)> =
-            self.settings.recent_files.iter().filter_map(|r| self.probe(&r.path).map(|e| (e, history::ago(r.at, now)))).take(7).collect();
+        let files: Vec<(Entry, String)> = self
+            .settings
+            .recent_files
+            .iter()
+            .filter_map(|r| self.probe(&r.path).map(|e| (e, history::ago(r.at, now))))
+            .take(if pro {
+                12
+            } else if minimal {
+                10
+            } else {
+                7
+            })
+            .collect();
         let drives = self.drives.clone();
         let activity: Vec<Activity> = self
             .settings
             .history
             .items
             .iter()
-            .take(3)
+            .take(if pro { 6 } else { 3 })
             .map(|a| (a.text.clone(), history::ago(a.at, now), a.kind, a.undo.as_ref().map(|_| a.id)))
             .collect();
 
         let look = self.settings.look.clone();
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            Frame::NONE.inner_margin(Margin { left: 32, right: 32, top: 26, bottom: 32 }).show(ui, |ui| {
-                let full_w = ui.available_width();
-                let right_w = if full_w > 900.0 && (look.shown("disks") || look.shown("acts")) { 340.0 } else { 0.0 };
-                let left_w = full_w - right_w - if right_w > 0.0 { 24.0 } else { 0.0 };
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(left_w);
-                        if look.shown("greet") {
-                            ui.label(RichText::new(format!("{greet}, {user}")).font(semibold(30.0)).color(pal.text));
-                            ui.label(
-                                RichText::new(if opened_today > 0 {
-                                    format!("{today} · сегодня вы открыли {}", plural(opened_today, "файл", "файла", "файлов"))
-                                } else {
-                                    format!("{today} · {} — быстрый переход к любой папке и команде", crate::keys::label("Ctrl+K"))
-                                })
-                                .color(pal.text_dim),
-                            );
-                            ui.add_space(22.0);
-                        }
-                        if look.shown("quick") {
-                            let cols = (if left_w < 600.0 { 2usize } else { 4 }).min(quick.len().max(1));
-                            let cw = (left_w - 10.0 * (cols as f32 - 1.0)) / cols as f32;
-                            ui.spacing_mut().item_spacing.y = 10.0;
-                            for row in quick.iter().enumerate().collect::<Vec<_>>().chunks(cols) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    for &(i, (name, meta, path, color, g)) in row {
-                                        let (rect, _) = ui.allocate_exact_size(vec2(cw, 118.0), Sense::hover());
-                                        let resp = ui
-                                            .interact(rect, Id::new(("home-q", i, tid)), Sense::click())
-                                            .say(Wt::Button, format!("{name}, {meta}"));
-                                        if i == 0 {
-                                            reach::zone(ui.ctx(), "files", ui.clip_rect(), resp.id);
-                                        }
-                                        let k = anim::flag(ui.ctx(), resp.id.with("hv"), resp.hovered(), 0.12);
-                                        let p = ui.painter();
-                                        // У обычной папки — её собственный значок на спокойном фоне, цветная плитка у особых мест.
-                                        let plain = *g == glyph::FOLDER;
-                                        let tint = if plain { pal.accent } else { *color };
-                                        let bg = mix(pal.content, tint, if pal.dark { 0.10 + 0.05 * k } else { 0.06 + 0.04 * k });
-                                        p.rect(
-                                            rect.translate(vec2(0.0, -2.0 * k)),
-                                            rad(14),
-                                            bg,
-                                            Stroke::new(1.0, mix(pal.card_border, tint, 0.25)),
-                                            StrokeKind::Inside,
-                                        );
-                                        let rect = rect.translate(vec2(0.0, -2.0 * k));
-                                        let tile = Rect::from_min_size(rect.min + vec2(14.0, 14.0), vec2(36.0, 36.0));
-                                        if plain {
-                                            self.place_icon(p, tile.expand(2.0), path);
-                                        } else {
-                                            p.rect_filled(tile, rad(10), *color);
-                                            paint_glyph(p, tile.center(), *g, 16.0, Color32::WHITE);
-                                        }
-                                        let g1 = elided(p, name, semibold(14.0), pal.text, cw - 28.0);
-                                        p.galley(pos2(rect.left() + 14.0, rect.bottom() - 46.0), g1, pal.text);
-                                        let g2 = elided(p, meta, FontId::proportional(12.0), pal.text_dim, cw - 28.0);
-                                        p.galley(pos2(rect.left() + 14.0, rect.bottom() - 26.0), g2, pal.text_dim);
-                                        self.drop_zones.push((rect, path.clone()));
-                                        if resp.clicked() {
-                                            actions.push(Action::Navigate(path.clone()));
-                                        }
-                                        if resp.middle_clicked() {
-                                            actions.push(Action::OpenInNewTab(path.clone()));
-                                        }
-                                    }
-                                });
+            Frame::NONE
+                .inner_margin(if minimal {
+                    Margin::same(12)
+                } else if pro {
+                    Margin::same(18)
+                } else {
+                    Margin { left: 32, right: 32, top: 26, bottom: 32 }
+                })
+                .show(ui, |ui| {
+                    let full_w = ui.available_width();
+                    let right_w = if full_w > 900.0 && (look.shown("disks") || look.shown("acts")) { 340.0 } else { 0.0 };
+                    let left_w = full_w - right_w - if right_w > 0.0 { 24.0 } else { 0.0 };
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(left_w);
+                            if look.shown("greet") {
+                                ui.label(
+                                    RichText::new(format!("{greet}, {user}"))
+                                        .font(semibold(if minimal || pro { 21. } else { 30. }))
+                                        .color(pal.text),
+                                );
+                                ui.label(
+                                    RichText::new(if opened_today > 0 {
+                                        format!("{today} · сегодня вы открыли {}", plural(opened_today, "файл", "файла", "файлов"))
+                                    } else {
+                                        format!("{today} · {} — быстрый переход к любой папке и команде", crate::keys::label("Ctrl+K"))
+                                    })
+                                    .color(pal.text_dim),
+                                );
+                                ui.add_space(22.0);
                             }
-                            ui.add_space(14.0);
-                        }
-                        if look.shown("recent") {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Недавние файлы").font(semibold(16.0)).color(pal.text));
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    let l =
-                                        egui::Label::new(RichText::new("Вся история").size(13.0).color(pal.accent)).sense(Sense::click());
-                                    if ui.add(l).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                        actions.push(Action::OpenJournal(crate::app::JournalTab::Files));
-                                    }
-                                });
-                            });
-                            ui.add_space(8.0);
-                            Frame::NONE
-                                .fill(pal.card)
-                                .stroke(Stroke::new(1.0, pal.card_border))
-                                .corner_radius(rad(14))
-                                .inner_margin(Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.set_width(left_w - 12.0);
-                                    if files.is_empty() {
-                                        ui.add_space(14.0);
-                                        ui.label(
-                                            RichText::new("   Здесь появятся файлы, которые вы открываете через Стриж")
-                                                .color(pal.text_faint),
-                                        );
-                                        ui.add_space(14.0);
-                                    }
-                                    for (i, (e, when)) in files.iter().enumerate() {
-                                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
-                                        let resp =
-                                            ui.interact(rect, Id::new(("home-f", i, tid)), Sense::click()).say(Wt::Button, spoken(e));
-                                        let p = ui.painter();
-                                        p.rect_filled(rect, rad(9), hover_fill(ui, resp.id, resp.hovered(), &pal));
-                                        let tile = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 17.0), vec2(34.0, 34.0));
-                                        paint_ext_tile(p, tile, e, &pal);
-                                        let x = tile.right() + 12.0;
-                                        let wn = rect.width() * 0.48;
-                                        let g1 = elided(p, &e.name, FontId::proportional(14.0), pal.text, wn);
-                                        p.galley(pos2(x, rect.center().y - 17.0), g1, pal.text);
-                                        let g2 = elided(p, &format_size(e.size), FontId::proportional(12.0), pal.text_faint, wn);
-                                        p.galley(pos2(x, rect.center().y + 2.0), g2, pal.text_faint);
-                                        let folder = e
-                                            .path
-                                            .parent()
-                                            .and_then(|x| x.file_name())
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .unwrap_or_default();
-                                        let fx = rect.left() + rect.width() * 0.6;
-                                        paint_folder(p, Rect::from_center_size(pos2(fx, rect.center().y), vec2(14.0, 14.0)), false);
-                                        let g3 = elided(p, &folder, FontId::proportional(13.0), pal.text_dim, rect.width() * 0.22);
-                                        p.galley(pos2(fx + 12.0, rect.center().y - g3.size().y / 2.0), g3, pal.text_dim);
-                                        p.text(
-                                            pos2(rect.right() - 12.0, rect.center().y),
-                                            Align2::RIGHT_CENTER,
-                                            when,
-                                            FontId::proportional(13.0),
-                                            pal.text_dim,
-                                        );
-                                        if resp.double_clicked() || resp.clicked() {
-                                            actions.push(Action::OpenEntry(e.path.clone()));
+                            if look.shown("quick") {
+                                let cols = (if left_w < 300. || (minimal && left_w < 620.) {
+                                    1
+                                } else if pro || minimal || left_w < 600.0 {
+                                    2usize
+                                } else {
+                                    4
+                                })
+                                .min(quick.len().max(1));
+                                let cw = (left_w - 10.0 * (cols as f32 - 1.0)) / cols as f32;
+                                ui.spacing_mut().item_spacing.y = if minimal {
+                                    2.
+                                } else if pro {
+                                    5.
+                                } else {
+                                    10.
+                                };
+                                for row in quick.iter().enumerate().collect::<Vec<_>>().chunks(cols) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        for &(i, (name, meta, path, color, g)) in row {
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                vec2(
+                                                    cw,
+                                                    if minimal {
+                                                        34.
+                                                    } else if pro {
+                                                        58.
+                                                    } else {
+                                                        118.
+                                                    },
+                                                ),
+                                                Sense::hover(),
+                                            );
+                                            let resp = ui
+                                                .interact(rect, Id::new(("home-q", i, tid)), Sense::click())
+                                                .say(Wt::Button, format!("{name}, {meta}"));
+                                            if i == 0 {
+                                                reach::zone(ui.ctx(), "files", ui.clip_rect(), resp.id);
+                                            }
+                                            let k = anim::flag(ui.ctx(), resp.id.with("hv"), resp.hovered(), 0.12);
+                                            let p = ui.painter();
+                                            // У обычной папки — её собственный значок на спокойном фоне, цветная плитка у особых мест.
+                                            let plain = *g == glyph::FOLDER;
+                                            let tint = if plain { pal.accent } else { *color };
+                                            if minimal || pro {
+                                                if pro || resp.hovered() || resp.has_focus() {
+                                                    p.rect_filled(
+                                                        rect,
+                                                        rad(7),
+                                                        if resp.hovered() || resp.has_focus() { pal.hover } else { pal.card },
+                                                    );
+                                                }
+                                                if pro {
+                                                    p.rect_filled(
+                                                        Rect::from_min_size(rect.min + vec2(0., 8.), vec2(3., rect.height() - 16.)),
+                                                        rad(2),
+                                                        tint,
+                                                    );
+                                                }
+                                                let tile = Rect::from_center_size(
+                                                    pos2(rect.left() + 22., rect.center().y),
+                                                    egui::Vec2::splat(if pro { 24. } else { 18. }),
+                                                );
+                                                if plain {
+                                                    self.place_icon(p, tile, path);
+                                                } else {
+                                                    paint_glyph(p, tile.center(), *g, 16., tint);
+                                                }
+                                                let w = (cw - 54.).max(1.);
+                                                let title = elided(p, name, semibold(14.), pal.text, w);
+                                                let y = rect.center().y - title.size().y / 2. - if pro { 9. } else { 0. };
+                                                p.galley(pos2(rect.left() + 44., y), title, pal.text);
+                                                if pro {
+                                                    let info = elided(p, meta, FontId::proportional(12.), pal.text_dim, w);
+                                                    p.galley(pos2(rect.left() + 44., rect.center().y + 2.), info, pal.text_dim);
+                                                }
+                                            } else {
+                                                let bg = mix(pal.content, tint, if pal.dark { 0.10 + 0.05 * k } else { 0.06 + 0.04 * k });
+                                                p.rect(
+                                                    rect.translate(vec2(0.0, -2.0 * k)),
+                                                    rad(14),
+                                                    bg,
+                                                    Stroke::new(1.0, mix(pal.card_border, tint, 0.25)),
+                                                    StrokeKind::Inside,
+                                                );
+                                                let rect = rect.translate(vec2(0.0, -2.0 * k));
+                                                let tile = Rect::from_min_size(rect.min + vec2(14.0, 14.0), vec2(36.0, 36.0));
+                                                if plain {
+                                                    self.place_icon(p, tile.expand(2.0), path);
+                                                } else {
+                                                    p.rect_filled(tile, rad(10), *color);
+                                                    paint_glyph(p, tile.center(), *g, 16.0, Color32::WHITE);
+                                                }
+                                                let g1 = elided(p, name, semibold(14.0), pal.text, cw - 28.0);
+                                                p.galley(pos2(rect.left() + 14.0, rect.bottom() - 46.0), g1, pal.text);
+                                                let g2 = elided(p, meta, FontId::proportional(12.0), pal.text_dim, cw - 28.0);
+                                                p.galley(pos2(rect.left() + 14.0, rect.bottom() - 26.0), g2, pal.text_dim);
+                                            }
+                                            resp.clone().on_hover_text(path.display().to_string());
+                                            self.drop_zones.push((rect, path.clone()));
+                                            if resp.clicked() {
+                                                actions.push(Action::Navigate(path.clone()));
+                                            }
+                                            if resp.middle_clicked() {
+                                                actions.push(Action::OpenInNewTab(path.clone()));
+                                            }
                                         }
-                                        let path = e.path.clone();
-                                        with_context_menu(&resp, &pal, |ui| {
-                                            if menu_item_ex(ui, &pal, Some(glyph::OPEN_WITH), "Открыть", "", true, true, None) {
-                                                actions.push(Action::OpenEntry(path.clone()));
-                                            }
-                                            if menu_item(ui, &pal, Some(glyph::DOCUMENT), "Перейти к расположению", "", true)
-                                            {
-                                                actions.push(Action::ShowInFolder(path.clone()));
-                                            }
-                                        });
-                                    }
+                                    });
+                                }
+                                ui.add_space(14.0);
+                            }
+                            if look.shown("recent") {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Недавние файлы").font(semibold(16.0)).color(pal.text));
+                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                        let l = egui::Label::new(RichText::new("Вся история").size(13.0).color(pal.accent))
+                                            .sense(Sense::click());
+                                        if ui.add(l).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                            actions.push(Action::OpenJournal(crate::app::JournalTab::Files));
+                                        }
+                                    });
                                 });
+                                ui.add_space(8.0);
+                                Frame::NONE
+                                    .fill(pal.card)
+                                    .stroke(Stroke::new(1.0, pal.card_border))
+                                    .corner_radius(rad(14))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(left_w - 12.0);
+                                        if files.is_empty() {
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                RichText::new("   Здесь появятся файлы, которые вы открываете через Стриж")
+                                                    .color(pal.text_faint),
+                                            );
+                                            ui.add_space(14.0);
+                                        }
+                                        for (i, (e, when)) in files.iter().enumerate() {
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                vec2(
+                                                    ui.available_width(),
+                                                    if minimal {
+                                                        34.
+                                                    } else if pro {
+                                                        42.
+                                                    } else {
+                                                        50.
+                                                    },
+                                                ),
+                                                Sense::hover(),
+                                            );
+                                            let resp =
+                                                ui.interact(rect, Id::new(("home-f", i, tid)), Sense::click()).say(Wt::Button, spoken(e));
+                                            let p = ui.painter();
+                                            p.rect_filled(rect, rad(9), hover_fill(ui, resp.id, resp.hovered(), &pal));
+                                            let cy = rect.center().y;
+                                            let tile = Rect::from_center_size(
+                                                pos2(rect.left() + if minimal { 18. } else { 27. }, cy),
+                                                egui::Vec2::splat(if minimal { 24. } else { 34. }),
+                                            );
+                                            paint_ext_tile(p, tile, e, &pal);
+                                            let x = tile.right() + 10.;
+                                            let mut end = rect.right() - 10.;
+                                            if rect.width() > 320. {
+                                                let time = elided(p, when, FontId::proportional(12.), pal.text_dim, 112.);
+                                                end -= time.size().x;
+                                                p.galley(pos2(end, cy - time.size().y / 2.), time, pal.text_dim);
+                                                end -= 14.;
+                                            }
+                                            if !minimal && rect.width() > 480. {
+                                                let folder =
+                                                    e.path.parent().and_then(|x| x.file_name()).unwrap_or_default().to_string_lossy();
+                                                let fw = rect.width() * 0.22;
+                                                end -= fw;
+                                                paint_folder(p, Rect::from_center_size(pos2(end, cy), vec2(14., 14.)), false);
+                                                let label = elided(p, &folder, FontId::proportional(13.), pal.text_dim, fw - 14.);
+                                                p.galley(pos2(end + 12., cy - label.size().y / 2.), label, pal.text_dim);
+                                                end -= 18.;
+                                            }
+                                            if !minimal {
+                                                let size = elided(
+                                                    p,
+                                                    &format_size(e.size),
+                                                    FontId::proportional(12.),
+                                                    pal.text_faint,
+                                                    (end - x).max(1.),
+                                                );
+                                                p.galley(pos2(x, cy + 1.), size, pal.text_faint);
+                                            }
+                                            let title = elided(p, &e.name, FontId::proportional(14.), pal.text, (end - x).max(1.));
+                                            p.galley(pos2(x, cy - title.size().y / 2. - if minimal { 0. } else { 9. }), title, pal.text);
+                                            resp.clone().on_hover_text(e.path.display().to_string());
+                                            if resp.double_clicked() || resp.clicked() {
+                                                actions.push(Action::OpenEntry(e.path.clone()));
+                                            }
+                                            let path = e.path.clone();
+                                            with_context_menu(&resp, &pal, |ui| {
+                                                if menu_item_ex(ui, &pal, Some(glyph::OPEN_WITH), "Открыть", "", true, true, None) {
+                                                    actions.push(Action::OpenEntry(path.clone()));
+                                                }
+                                                if menu_item(ui, &pal, Some(glyph::DOCUMENT), "Перейти к расположению", "", true)
+                                                {
+                                                    actions.push(Action::ShowInFolder(path.clone()));
+                                                }
+                                            });
+                                        }
+                                    });
+                            }
+                        });
+                        if right_w > 0.0 {
+                            ui.add_space(24.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(right_w);
+                                self.home_side(ui, right_w, tid, &drives, &activity, actions);
+                            });
                         }
                     });
-                    if right_w > 0.0 {
-                        ui.add_space(24.0);
-                        ui.vertical(|ui| {
-                            ui.set_width(right_w);
-                            self.home_side(ui, right_w, tid, &drives, &activity, actions);
-                        });
+                    // В узком окне диски и действия не пропадают, а встают под файлами.
+                    if right_w == 0.0 {
+                        ui.add_space(20.0);
+                        self.home_side(ui, full_w, tid, &drives, &activity, actions);
                     }
                 });
-                // В узком окне диски и действия не пропадают, а встают под файлами.
-                if right_w == 0.0 {
-                    ui.add_space(20.0);
-                    self.home_side(ui, full_w, tid, &drives, &activity, actions);
-                }
-            });
         });
     }
 
@@ -4724,6 +4873,55 @@ fn segment(ui: &mut Ui, pal: &Palette, label: &str, on: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_menu_captions_follow_profile() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, "", 0);
+        for mode in Interface::MODES {
+            let pal = Palette::build(true, &mode.initial(), None);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                menu_icon_row(
+                    ui,
+                    &pal,
+                    &[
+                        (glyph::CUT, "Вырезать (Ctrl+X)", true),
+                        (glyph::COPY, "Копировать (Ctrl+C)", true),
+                        (glyph::RENAME, "Переименовать (F2)", true),
+                        (glyph::DELETE, "Удалить в корзину (Del)", true),
+                    ],
+                );
+            });
+            out.textures_delta.clear();
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            for label in ["Вырезать", "Копия", "Имя", "В корзину"] {
+                assert_eq!(labels.contains(&label), mode == Interface::Fluent, "{labels:?}");
+            }
+            for key in ["Ctrl+X", "Ctrl+C", "F2", "Del"] {
+                assert_eq!(labels.contains(&key), mode == Interface::Pro, "{labels:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn menu_density_tracks_profile_in_both_themes() {
+        for dark in [true, false] {
+            for (mode, height) in [(Interface::Personal, 32.), (Interface::Minimal, 26.), (Interface::Fluent, 34.), (Interface::Pro, 29.)] {
+                let mut look = mode.initial();
+                look.accent = crate::look::Accent::Custom([50, 80, 120]);
+                let palette = Palette::build(dark, &look, None);
+                assert_eq!(palette.interface, mode);
+                assert_eq!(palette.menu_height(), height);
+            }
+        }
+    }
 
     #[test]
     fn middle_is_cut_not_the_end() {

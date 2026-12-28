@@ -18,6 +18,7 @@ pub enum ThemeChoice {
 /// Палитра интерфейса (Kometa 2). Основной текст — контраст не ниже WCAG AA.
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub interface: crate::look::Interface,
     pub dark: bool,
     /// Полоса вкладок (сливается с заголовком окна).
     pub chrome: Color32,
@@ -52,6 +53,7 @@ impl Palette {
     pub fn dark() -> Self {
         let rgb = Color32::from_rgb;
         Palette {
+            interface: crate::look::Interface::Personal,
             dark: true,
             chrome: rgb(0x0E, 0x0E, 0x10),
             window: rgb(0x1E, 0x1E, 0x22),
@@ -84,6 +86,7 @@ impl Palette {
     pub fn light() -> Self {
         let rgb = Color32::from_rgb;
         Palette {
+            interface: crate::look::Interface::Personal,
             dark: false,
             chrome: rgb(0xE8, 0xEC, 0xF1),
             window: rgb(0xF9, 0xF9, 0xFB),
@@ -128,6 +131,7 @@ impl Palette {
     pub fn build(dark: bool, look: &crate::look::Look, system: Option<[u8; 3]>) -> Self {
         use crate::look::Accent;
         let mut p = if dark { Self::dark() } else { Self::light() };
+        p.interface = look.interface;
         let base = look.base(dark);
         let plain = if dark { crate::look::DARK[0].1 } else { crate::look::LIGHT[0].1 };
         if base != plain {

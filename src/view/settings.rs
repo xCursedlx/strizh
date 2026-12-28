@@ -61,13 +61,40 @@ impl App {
             let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
             let nav = Rect::from_min_size(area.min, vec2(190.0, h));
             // В низком окне строки сжимаются, чтобы поместились все.
-            let step = (h / PAGES.len() as f32).min(40.0);
+            let step = (h / PAGES.len() as f32).min(match pal.interface {
+                Interface::Minimal => 32.,
+                Interface::Pro => 36.,
+                Interface::Fluent => 46.,
+                Interface::Personal => 40.,
+            });
+            if h >= step * PAGES.len() as f32 + 36. {
+                ui.painter().text(
+                    nav.left_bottom() + vec2(12., -10.),
+                    Align2::LEFT_BOTTOM,
+                    pal.interface.label().0,
+                    semibold(13.),
+                    pal.accent,
+                );
+            }
             for (i, (g, name)) in PAGES.iter().enumerate() {
                 let r = Rect::from_min_size(nav.min + vec2(0.0, i as f32 * step), vec2(nav.width(), step - 4.0));
                 let resp = ui.interact(r, Id::new(("set-page", i)), Sense::click());
                 let on = self.settings_page == i;
                 let resp = resp.say_on(Wt::Tab, on, *name);
-                ui.painter().rect_filled(r, rad(9), if on { pal.selection } else { hover_fill(ui, resp.id, resp.hovered(), &pal) });
+                ui.painter().rect_filled(
+                    r,
+                    rad(9),
+                    if on && pal.interface == Interface::Minimal {
+                        Color32::TRANSPARENT
+                    } else if on {
+                        pal.selection
+                    } else {
+                        hover_fill(ui, resp.id, resp.hovered(), &pal)
+                    },
+                );
+                if on && matches!(pal.interface, Interface::Minimal | Interface::Pro) {
+                    ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(0., 5.), vec2(3., r.height() - 10.)), rad(2), pal.accent);
+                }
                 paint_glyph(ui.painter(), pos2(r.left() + 20.0, r.center().y), *g, 15.0, if on { pal.accent } else { pal.text_dim });
                 let f = if on { semibold(14.0) } else { FontId::proportional(14.0) };
                 ui.painter().text(pos2(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, *name, f, pal.text);
@@ -83,7 +110,12 @@ impl App {
             let page = Rect::from_min_max(pos2(nav.right() + 22.0, area.top()), area.max);
             let mut c = ui.new_child(UiBuilder::new().max_rect(page).id_salt("set-body"));
             ScrollArea::vertical().id_salt(("set", self.settings_page)).auto_shrink(false).show(&mut c, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().item_spacing.y = match pal.interface {
+                    Interface::Minimal => 3.,
+                    Interface::Pro => 5.,
+                    Interface::Fluent => 9.,
+                    _ => 6.,
+                };
                 match self.settings_page {
                     0 => self.page_style(ui, &mut l, actions),
                     1 => self.page_picture(ui, &mut l, actions),
@@ -156,46 +188,60 @@ impl App {
             actions.push(Action::SwitchInterface(look::Interface::Personal));
         }
         ui.label(RichText::new("У каждого режима свои настройки. Тема окна общая.").size(12.5).color(pal.text_dim));
-        head(ui, &pal, "Готовые стили для текущего режима");
-        let presets = look::presets();
-        let per = 3;
-        let gap = 10.0;
-        let w = (ui.available_width() - gap * (per as f32 - 1.0)) / per as f32;
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), presets.len().div_ceil(per) as f32 * 112.0), Sense::hover());
-        for (i, (name, dark, look)) in presets.iter().enumerate() {
-            let at = area.min + vec2((i % per) as f32 * (w + gap), (i / per) as f32 * 112.0);
-            let r = Rect::from_min_size(at, vec2(w, 78.0));
-            let dark_now = dark.unwrap_or(pal.dark);
-            let resp = ui
-                .interact(Rect::from_min_size(at, vec2(w, 100.0)), Id::new(("preset", i)), Sense::click())
-                .say(Wt::Button, format!("Стиль {name}"));
-            // Своя картинка при смене стиля остаётся.
-            let keep = Look {
-                interface: l.interface,
-                picture: l.picture.clone(),
-                dim: l.dim,
-                blur: l.blur,
-                under_all: l.under_all,
-                tile: l.tile,
-                ..look.clone()
-            };
-            let on = keep == *l && dark_now == pal.dark;
-            miniature(ui.painter(), r, &Palette::build(dark_now, look, self.sys_accent), look);
-            let line =
-                if on { Stroke::new(2.0, pal.accent) } else { Stroke::new(1.0, if resp.hovered() { pal.text_faint } else { pal.border }) };
-            ui.painter().rect_stroke(r, rad(9), line, StrokeKind::Outside);
-            ui.painter().text(
-                pos2(r.center().x, r.bottom() + 12.0),
-                Align2::CENTER_CENTER,
-                *name,
-                if on { semibold(12.5) } else { FontId::proportional(12.5) },
-                if on { pal.text } else { pal.text_dim },
-            );
-            if resp.clicked() {
-                actions.push(Action::ApplyStyle(*dark, Box::new(keep.clone())));
-                *l = keep;
+        ui.label(
+            RichText::new(match l.interface {
+                Interface::Minimal => "Главная списком, компактные меню и настройки.",
+                Interface::Pro => "Больше истории на главной, сочетания клавиш под значками команд.",
+                Interface::Fluent => "Крупные карточки папок, подписи под значками команд и широкие вкладки настроек.",
+                Interface::Personal => "Сохранённое оформление и привычный размер меню.",
+            })
+            .size(13.)
+            .color(pal.text),
+        );
+        ui.collapsing("Готовые стили для текущего режима", |ui| {
+            let presets = look::presets();
+            let per = 3;
+            let gap = 10.0;
+            let w = (ui.available_width() - gap * (per as f32 - 1.0)) / per as f32;
+            let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), presets.len().div_ceil(per) as f32 * 112.0), Sense::hover());
+            for (i, (name, dark, look)) in presets.iter().enumerate() {
+                let at = area.min + vec2((i % per) as f32 * (w + gap), (i / per) as f32 * 112.0);
+                let r = Rect::from_min_size(at, vec2(w, 78.0));
+                let dark_now = dark.unwrap_or(pal.dark);
+                let resp = ui
+                    .interact(Rect::from_min_size(at, vec2(w, 100.0)), Id::new(("preset", i)), Sense::click())
+                    .say(Wt::Button, format!("Стиль {name}"));
+                // Своя картинка при смене стиля остаётся.
+                let keep = Look {
+                    interface: l.interface,
+                    picture: l.picture.clone(),
+                    dim: l.dim,
+                    blur: l.blur,
+                    under_all: l.under_all,
+                    tile: l.tile,
+                    ..look.clone()
+                };
+                let on = keep == *l && dark_now == pal.dark;
+                miniature(ui.painter(), r, &Palette::build(dark_now, look, self.sys_accent), look);
+                let line = if on {
+                    Stroke::new(2.0, pal.accent)
+                } else {
+                    Stroke::new(1.0, if resp.hovered() { pal.text_faint } else { pal.border })
+                };
+                ui.painter().rect_stroke(r, rad(9), line, StrokeKind::Outside);
+                ui.painter().text(
+                    pos2(r.center().x, r.bottom() + 12.0),
+                    Align2::CENTER_CENTER,
+                    *name,
+                    if on { semibold(12.5) } else { FontId::proportional(12.5) },
+                    if on { pal.text } else { pal.text_dim },
+                );
+                if resp.clicked() {
+                    actions.push(Action::ApplyStyle(*dark, Box::new(keep.clone())));
+                    *l = keep;
+                }
             }
-        }
+        });
         head(ui, &pal, "Цвета");
         group(ui, &pal, |ui| {
             settings_row(ui, &pal, "Тема", "", |ui| {
@@ -480,7 +526,17 @@ impl App {
                 let b = Rect::from_center_size(c0, vec2(42.0, 42.0));
                 let resp = ui.interact(b, Id::new(("fold-col", i)), Sense::click());
                 let on = l.folder == Some(*c) || (i == 0 && l.folder.is_none());
-                ui.painter().rect_filled(b, rad(9), if on { pal.selection } else { hover_fill(ui, resp.id, resp.hovered(), &pal) });
+                ui.painter().rect_filled(
+                    b,
+                    rad(9),
+                    if on && pal.interface == Interface::Minimal {
+                        Color32::TRANSPARENT
+                    } else if on {
+                        pal.selection
+                    } else {
+                        hover_fill(ui, resp.id, resp.hovered(), &pal)
+                    },
+                );
                 icons::paint_folder_as(ui.painter(), b.shrink(6.0), false, Some(*c), None);
                 if resp.on_hover_text(*n).say_on(Wt::RadioButton, on, format!("Цвет папок: {n}")).clicked() {
                     l.folder = (i > 0).then_some(*c);
