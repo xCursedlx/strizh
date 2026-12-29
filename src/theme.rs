@@ -367,8 +367,9 @@ pub fn install_fonts(ctx: &egui::Context, own: &str, scripts: u8) {
         None => (read(own).filter(|d| valid_font(d)), None),
     };
     let mut prop = Vec::new();
-    if let Some(d) = own_r.clone() {
-        fonts.font_data.insert("own".into(), Arc::new(FontData::from_owned(d)));
+    let regular = own_r.map(|d| Arc::new(FontData::from_owned(d)));
+    if let Some(d) = regular.clone() {
+        fonts.font_data.insert("own".into(), d);
         prop.push("own".to_string());
     }
     if let Some(d) = load(&["segoeui.ttf"]) {
@@ -389,8 +390,8 @@ pub fn install_fonts(ctx: &egui::Context, own: &str, scripts: u8) {
     fonts.families.insert(FontFamily::Proportional, prop.clone());
 
     let mut semi = Vec::new();
-    if let Some(d) = own_b.or(own_r) {
-        fonts.font_data.insert("own-bold".into(), Arc::new(FontData::from_owned(d)));
+    if let Some(d) = own_b.map(|d| Arc::new(FontData::from_owned(d))).or(regular) {
+        fonts.font_data.insert("own-bold".into(), d);
         semi.push("own-bold".to_string());
     }
     if let Some(d) = load(&["seguisb.ttf", "segoeuib.ttf"]) {

@@ -126,7 +126,6 @@ fn renderer() -> eframe::Renderer {
     match std::env::var("KOMETA_RENDERER").as_deref() {
         Ok("glow") | Ok("opengl") => eframe::Renderer::Glow,
         Ok("wgpu") | Ok("dx12") => eframe::Renderer::Wgpu,
-        _ if cfg!(windows) => eframe::Renderer::Wgpu,
         _ => eframe::Renderer::Glow,
     }
 }
@@ -264,11 +263,13 @@ fn main() {
     );
     if let Err(e) = result {
         let fallback_tried = std::env::var_os("KOMETA_FALLBACK").is_some();
-        if renderer == eframe::Renderer::Wgpu && !fallback_tried {
-            // Перезапуск с OpenGL отдельным процессом (цикл событий нельзя создать дважды).
+        if !fallback_tried {
+            // Перезапуск с другим рендерером отдельным процессом (цикл событий нельзя создать дважды).
             if let Ok(exe) = std::env::current_exe() {
                 let mut cmd = std::process::Command::new(exe);
-                cmd.args(std::env::args_os().skip(1)).env("KOMETA_RENDERER", "glow").env("KOMETA_FALLBACK", "1");
+                cmd.args(std::env::args_os().skip(1))
+                    .env("KOMETA_RENDERER", if renderer == eframe::Renderer::Glow { "wgpu" } else { "glow" })
+                    .env("KOMETA_FALLBACK", "1");
                 if cmd.spawn().is_ok() {
                     return;
                 }

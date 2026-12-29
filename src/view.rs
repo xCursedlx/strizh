@@ -1563,11 +1563,10 @@ impl App {
                                 }
                             }
                         } else {
-                            let mut subs = subfolders_cached(ui, &popup_path, show_hidden);
+                            let (subs, pending) = subfolders_cached(ui, &popup_path, show_hidden);
                             if subs.is_empty() {
-                                menu_item(ui, &pal, None, "Нет вложенных папок", "", false);
+                                menu_item(ui, &pal, None, if pending { "Читаем папки…" } else { "Нет вложенных папок" }, "", false);
                             }
-                            subs.truncate(300);
                             for (name, sp) in subs {
                                 if menu_item(ui, &pal, None, &name, "", true) {
                                     actions.push(Action::Navigate(sp));
@@ -5209,35 +5208,39 @@ fn is_system_drive(d: &Drive) -> bool {
 }
 
 /// То же, но диск спрашиваем раз в пару секунд, а не в каждом кадре.
-fn subfolders_cached(ui: &Ui, dir: &Path, show_hidden: bool) -> Vec<(String, PathBuf)> {
+fn subfolders_cached(ui: &Ui, dir: &Path, show_hidden: bool) -> (Vec<(String, PathBuf)>, bool) {
     type Kept = (PathBuf, Instant, Arc<Vec<(String, PathBuf)>>);
-    let id = Id::new("crumb-subs");
-    if let Some((_, _, v)) = ui.data(|d| d.get_temp::<Kept>(id)).filter(|k| k.0 == dir && k.1.elapsed() < Duration::from_secs(2)) {
-        return v.to_vec();
+    let id = Id::new(("crumb-subs", show_hidden));
+    if let Some((_, when, v)) = ui.data(|d| d.get_temp::<Kept>(id)).filter(|k| k.0 == dir && k.1.elapsed() < Duration::from_secs(2)) {
+        return (v.to_vec(), when > Instant::now());
     }
-    if crate::platform::is_remote(dir) {
-        // Сетевую папку читаем в фоне, пока показываем прежнее.
+    {
+        // Читаем в фоне и для локальных каталогов.
         let old = ui.data(|d| d.get_temp::<Kept>(id)).filter(|k| k.0 == dir).map(|k| k.2).unwrap_or_default();
         let later = Instant::now() + Duration::from_secs(20);
         ui.data_mut(|d| d.insert_temp::<Kept>(id, (dir.to_path_buf(), later, old.clone())));
         let (ctx, dir) = (ui.ctx().clone(), dir.to_path_buf());
-        std::thread::spawn(move || {
+        crate::search::directory_task(&dir.clone(), move || {
             let v = Arc::new(subfolders(&dir, show_hidden));
-            ctx.data_mut(|d| d.insert_temp::<Kept>(id, (dir, Instant::now() + Duration::from_secs(20), v)));
+            ctx.data_mut(|d| {
+                if d.get_temp::<Kept>(id).is_some_and(|k| k.0 == dir && k.1 == later) {
+                    d.insert_temp::<Kept>(id, (dir, Instant::now(), v));
+                }
+            });
             ctx.request_repaint();
         });
-        return old.to_vec();
+        (old.to_vec(), true)
     }
-    let v = Arc::new(subfolders(dir, show_hidden));
-    ui.data_mut(|d| d.insert_temp::<Kept>(id, (dir.to_path_buf(), Instant::now(), v.clone())));
-    v.to_vec()
 }
 
 fn subfolders(dir: &Path, show_hidden: bool) -> Vec<(String, PathBuf)> {
-    let mut v: Vec<Entry> =
-        fs_model::read_dir_entries(dir).unwrap_or_default().into_iter().filter(|e| e.is_dir && (show_hidden || !e.hidden)).collect();
+    let mut v: Vec<Entry> = fs_model::read_entries(dir, true, || false)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.is_dir && (show_hidden || !e.hidden))
+        .collect();
     fs_model::sort_entries(&mut v, SortSpec::default());
-    v.into_iter().map(|e| (e.name, e.path)).collect()
+    v.into_iter().take(300).map(|e| (e.name, e.path)).collect()
 }
 
 /// Заголовок раздела с кнопкой «+» справа. Возвращает true при нажатии.

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive;
 use crate::batch;
-use crate::fs_model::{Cat, Entry, SortKey, SortSpec, format_size, matches_query, plural, sort_indices};
+use crate::fs_model::{Cat, Entry, SortKey, SortSpec, format_size, matches_query, plural};
 use crate::history::{self, ActKind, History, Recent, UndoOp, push_recent};
 use crate::keys;
 use crate::layout::{self, Layout};
@@ -311,6 +311,7 @@ pub struct LayoutKey {
 }
 
 pub struct Tab {
+    list_cancel: Arc<AtomicBool>,
     pub id: u64,
     /// Пустой путь — «Главная».
     pub path: PathBuf,
@@ -356,6 +357,7 @@ pub struct Tab {
 impl Tab {
     fn new(id: u64, path: PathBuf) -> Tab {
         Tab {
+            list_cancel: Arc::default(),
             id,
             path,
             back: Vec::new(),
@@ -421,18 +423,11 @@ impl Tab {
         self.path.as_os_str() == search::BIN
     }
 
+    fn spec(&self, hidden: bool, sort: SortSpec) -> search::ViewSpec {
+        search::ViewSpec { hidden, sort, category: self.cat, filter: self.filter.clone(), want: self.want }
+    }
     pub fn rebuild(&mut self, show_hidden: bool, sort: SortSpec) {
-        let q = self.filter.trim().to_lowercase();
-        let in_search = self.search.is_some();
-        let cat = self.cat;
-        let (want, now) = (self.want, chrono::Local::now());
-        self.view = (0..self.entries.len())
-            .filter(|&i| {
-                let e = &self.entries[i];
-                (show_hidden || !e.hidden) && (in_search || matches_query(&e.name_lc, &q)) && cat.matches(e.kind) && want.fits(e, now)
-            })
-            .collect();
-        sort_indices(&self.entries, &mut self.view, sort);
+        self.view = self.spec(show_hidden, sort).build(&self.entries, self.search.is_some());
         self.sorted = sort;
         self.view_version += 1;
     }
@@ -515,7 +510,12 @@ impl Tab {
 
     fn stats(&self, show_hidden: bool) -> std::cell::Ref<'_, Stats> {
         let key = Some((self.view_version, self.selected.version, show_hidden));
-        if self.stats.borrow().key != key {
+        let previous = self.stats.borrow().key;
+        if previous != key && previous.is_some_and(|k| k.0 == self.view_version && k.2 == show_hidden) {
+            let mut stats = self.stats.borrow_mut();
+            stats.selected = self.selection_stats_now();
+            stats.key = key;
+        } else if previous != key {
             let s = Stats {
                 key,
                 selected: self.selection_stats_now(),
@@ -573,6 +573,9 @@ impl Tab {
     }
 
     fn selection_stats_now(&self) -> (usize, u64) {
+        if self.selected.is_empty() {
+            return (0, 0);
+        }
         let mut n = 0;
         let mut size = 0;
         for &i in &self.view {
@@ -1670,8 +1673,8 @@ impl App {
         // Просьбы выделить или переименовать относились к прежней папке.
         t.pending_select.clear();
         t.rename_after_load = false;
-        t.entries.clear();
-        t.view.clear();
+        t.entries = Vec::new();
+        t.view = Vec::new();
         t.view_version += 1;
         t.error = None;
         t.scroll_req = Some(0.0);
@@ -1807,7 +1810,10 @@ impl App {
     }
 
     fn load(&mut self, idx: usize, keep_selection: bool) {
+        let sort = self.sort_of(&self.tabs[idx].path);
         let t = &mut self.tabs[idx];
+        t.list_cancel.store(true, Ordering::Relaxed);
+        t.list_cancel = Arc::default();
         t.in_archive = archive::split_virtual(&t.path).is_some();
         t.generation += 1;
         t.last_poll = Instant::now();
@@ -1826,7 +1832,18 @@ impl App {
             // Новый вход в папку — при появлении содержимого проиграем анимацию.
             t.shown_at = Instant::now() + Duration::from_secs(3600);
         }
-        search::spawn_list(t.id, t.generation, t.path.clone(), self.tx.clone(), self.wake.clone());
+        search::spawn_list(
+            search::Listing {
+                tab: t.id,
+                generation: t.generation,
+                path: t.path.clone(),
+                spec: t.spec(self.settings.show_hidden, sort),
+                tree: self.tree_children.contains_key(&t.path),
+                cancel: t.list_cancel.clone(),
+            },
+            self.tx.clone(),
+            self.wake.clone(),
+        );
     }
 
     /// Перечитывает раскрытые узлы дерева: удалённые и новые папки сразу видны.
@@ -2063,15 +2080,23 @@ impl App {
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Listed { tab, generation, path, result, mtime } => {
-                    match &result {
-                        Ok(v) => self.need_fonts(v.iter().map(|e| &e.name)),
-                        Err(_) => self.tree_refresh(),
+                Msg::Listed { tab, generation, path, result, mtime, mut prepared } => {
+                    if !self.tabs.iter().any(|t| t.id == tab && t.generation == generation && t.path == path && t.search.is_none()) {
+                        continue;
                     }
-                    if let Ok(v) = &result
-                        && self.tree_children.contains_key(&path)
-                    {
-                        self.tree_children.insert(path.clone(), search::tree_dirs(v));
+                    if let Some(p) = prepared.as_mut() {
+                        let found = self.scripts | p.scripts;
+                        if found != self.scripts {
+                            self.scripts = found;
+                            theme::install_fonts(&self.egui, &self.settings.look.font, found);
+                        }
+                        if let Some(dirs) = p.dirs.take()
+                            && let Some(slot) = self.tree_children.get_mut(&path)
+                        {
+                            *slot = dirs;
+                        }
+                    } else {
+                        self.tree_refresh();
                     }
                     let show_hidden = self.settings.show_hidden;
                     let sort = self.sort_of(&path);
@@ -2097,18 +2122,37 @@ impl App {
                             t.shown_at = Instant::now();
                         }
                         t.dir_mtime = mtime;
-                        t.rebuild(show_hidden, sort);
-                        let alive: HashSet<&PathBuf> = t.entries.iter().map(|e| &e.path).collect();
-                        t.selected.retain(|p| alive.contains(p));
-                        if !t.pending_select.is_empty() {
-                            let sel = std::mem::take(&mut t.pending_select);
-                            *t.selected = sel.iter().filter(|p| alive.contains(p)).cloned().collect();
-                            if let Some(first) = sel.into_iter().find(|p| alive.contains(p)) {
-                                t.cursor = Some(first.clone());
-                                t.anchor = Some(first.clone());
-                                t.ensure_visible = true;
-                                if std::mem::take(&mut t.rename_after_load) {
-                                    start_rename = Some((t.id, first));
+                        if let Some(p) = prepared
+                            && p.spec == t.spec(show_hidden, sort)
+                        {
+                            t.view = p.ids;
+                            t.sorted = sort;
+                            t.view_version += 1;
+                        } else {
+                            t.rebuild(show_hidden, sort);
+                        }
+                        if !t.selected.is_empty() || !t.pending_select.is_empty() {
+                            let requested = t.selected.len() + t.pending_select.len();
+                            let alive: HashSet<&PathBuf> = if requested <= 4 {
+                                t.entries
+                                    .iter()
+                                    .filter(|e| t.selected.contains(&e.path) || t.pending_select.contains(&e.path))
+                                    .map(|e| &e.path)
+                                    .collect()
+                            } else {
+                                t.entries.iter().map(|e| &e.path).collect()
+                            };
+                            t.selected.retain(|p| alive.contains(p));
+                            if !t.pending_select.is_empty() {
+                                let sel = std::mem::take(&mut t.pending_select);
+                                *t.selected = sel.iter().filter(|p| alive.contains(p)).cloned().collect();
+                                if let Some(first) = sel.into_iter().find(|p| alive.contains(p)) {
+                                    t.cursor = Some(first.clone());
+                                    t.anchor = Some(first.clone());
+                                    t.ensure_visible = true;
+                                    if std::mem::take(&mut t.rename_after_load) {
+                                        start_rename = Some((t.id, first));
+                                    }
                                 }
                             }
                         }
@@ -3625,6 +3669,7 @@ impl App {
                 }
                 if i < self.tabs.len() {
                     let mut t = self.tabs.remove(i);
+                    t.list_cancel.store(true, Ordering::Relaxed);
                     Self::cancel_search(&mut t);
                     self.closed_tabs.push((t.path, t.back, t.fwd));
                     if self.closed_tabs.len() > 20 {
@@ -4586,6 +4631,7 @@ impl App {
                     return;
                 }
                 Self::cancel_search(t);
+                t.list_cancel.store(true, Ordering::Relaxed);
                 t.generation += 1;
                 let cancel = Arc::new(AtomicBool::new(false));
                 t.search = Some(SearchState { query: q.clone(), cancel: cancel.clone(), done: false, truncated: false, scanned: 0 });

@@ -266,13 +266,26 @@ fn is_cloud(_: &fs::Metadata) -> bool {
 
 /// Читает каталог. Ошибки отдельных записей пропускаются (как в проводнике).
 pub fn read_dir_entries(dir: &Path) -> io::Result<Vec<Entry>> {
+    read_entries(dir, false, || false)
+}
+
+pub fn read_entries(dir: &Path, folders_only: bool, cancel: impl Fn() -> bool) -> io::Result<Vec<Entry>> {
     let rd = fs::read_dir(dir)?;
     let mut out = Vec::with_capacity(256);
     for de in rd.flatten() {
+        if cancel() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if folders_only && de.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
         // DirEntry::metadata на Windows берётся из данных FindNextFile — без лишних системных вызовов.
         let Ok(meta) = de.metadata() else { continue };
         let name = de.file_name().to_string_lossy().into_owned();
-        out.push(Entry::build(de.path(), name, &meta));
+        let e = Entry::build(de.path(), name, &meta);
+        if !folders_only || e.is_dir {
+            out.push(e);
+        }
     }
     Ok(out)
 }
@@ -331,52 +344,41 @@ pub fn order_name(key: SortKey, ascending: bool) -> &'static str {
 
 /// «Естественное» сравнение: file2 < file10, без учёта регистра (вход уже в нижнем регистре).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut ai, mut bi) = (a.char_indices().peekable(), b.char_indices().peekable());
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some((sa, ca)), Some((sb, cb))) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let mut ea = sa;
-                    while let Some(&(i, c)) = ai.peek() {
-                        if !c.is_ascii_digit() {
-                            break;
-                        }
-                        ea = i + 1;
-                        ai.next();
-                    }
-                    let mut eb = sb;
-                    while let Some(&(i, c)) = bi.peek() {
-                        if !c.is_ascii_digit() {
-                            break;
-                        }
-                        eb = i + 1;
-                        bi.next();
-                    }
-                    let na = a[sa..ea].trim_start_matches('0');
-                    let nb = b[sb..eb].trim_start_matches('0');
-                    let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                    // 01 и 1 равны численно — более короткая запись идёт первой.
-                    let ord = (ea - sa).cmp(&(eb - sb));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                } else {
-                    let ord = ca.cmp(&cb);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                    ai.next();
-                    bi.next();
-                }
-            }
+    // UTF-8 preserves scalar order. Skip the common prefix without decoding it.
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut i = 0;
+    while i < a.len().min(b.len()) && a[i] == b[i] {
+        i += 1;
+    }
+    if i == a.len() && i == b.len() {
+        return Ordering::Equal;
+    }
+    // An equal digit prefix may belong to numbers of different lengths.
+    if a.get(i).is_some_and(u8::is_ascii_digit) || b.get(i).is_some_and(u8::is_ascii_digit) {
+        while i > 0 && a[i - 1].is_ascii_digit() {
+            i -= 1
         }
     }
+    if i == a.len() || i == b.len() {
+        return a.len().cmp(&b.len());
+    }
+    if !a[i].is_ascii_digit() || !b[i].is_ascii_digit() {
+        return a[i].cmp(&b[i]);
+    }
+    fn number(x: &[u8]) -> (&[u8], usize) {
+        let mut end = 0;
+        while end < x.len() && x[end].is_ascii_digit() {
+            end += 1
+        }
+        let mut first = 0;
+        while first < end && x[first] == b'0' {
+            first += 1
+        }
+        (&x[first..end], end)
+    }
+    let (na, la) = number(&a[i..]);
+    let (nb, lb) = number(&b[i..]);
+    na.len().cmp(&nb.len()).then_with(|| na.cmp(nb)).then_with(|| la.cmp(&lb))
 }
 
 /// Сортировка: папки всегда сверху, затем выбранный ключ, затем имя.
@@ -389,7 +391,7 @@ pub fn sort_indices(entries: &[Entry], idx: &mut [usize], spec: SortSpec) {
     idx.sort_by(|&x, &y| compare(&entries[x], &entries[y], spec));
 }
 
-fn compare(a: &Entry, b: &Entry, spec: SortSpec) -> Ordering {
+pub(crate) fn compare(a: &Entry, b: &Entry, spec: SortSpec) -> Ordering {
     let dirs = b.is_dir.cmp(&a.is_dir);
     if dirs != Ordering::Equal && !spec.mixed {
         return dirs;
@@ -404,6 +406,9 @@ fn compare(a: &Entry, b: &Entry, spec: SortSpec) -> Ordering {
     };
     let ord = if spec.ascending { ord } else { ord.reverse() };
     // Равные — всегда по имени от А до Я: папки при порядке «сначала большие» не должны идти задом наперёд.
+    if spec.key == SortKey::Name {
+        return ord;
+    }
     ord.then_with(|| natural_cmp(&a.name_lc, &b.name_lc))
 }
 
