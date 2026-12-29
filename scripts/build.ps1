@@ -17,8 +17,12 @@ Copy-Item target\release\strizh.exe dist\Strizh.exe -Force
 $nsis = @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($nsis) {
     Write-Host "== Установщик" -ForegroundColor Cyan
-    & $nsis /V2 installer\strizh.nsi
+    & $nsis /V2 /INPUTCHARSET UTF8 installer\strizh.nsi
     if ($LASTEXITCODE -ne 0) { throw "makensis завершился с ошибкой" }
+    $versionLine = Select-String -Path installer/strizh.nsi -Pattern '^!define APP_VERSION "([^"]+)"'
+    $version = $versionLine.Matches[0].Groups[1].Value
+    $setup = Get-Item "dist/Strizh-Setup-$version.exe"
+    if ($setup.VersionInfo.ProductName -cne "Стриж") { throw "Неверная кодировка установщика" }
     Get-ChildItem dist\Strizh-Setup-*.exe | ForEach-Object { Write-Host "Готово: $($_.FullName)" -ForegroundColor Green }
 } else {
     Write-Host "NSIS не найден — установщик не собран (winget install NSIS.NSIS)." -ForegroundColor Yellow

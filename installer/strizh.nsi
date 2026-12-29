@@ -1,5 +1,5 @@
-; Установщик программы «Стриж» — устанавливается для текущего пользователя, права администратора не нужны.
-; Сборка:  makensis installer/strizh.nsi   (ожидает dist/Strizh.exe)
+﻿; Установщик программы «Стриж» — устанавливается для текущего пользователя, права администратора не нужны.
+; Сборка:  makensis /INPUTCHARSET UTF8 installer/strizh.nsi   (ожидает dist/Strizh.exe)
 
 Unicode true
 SetCompressor /SOLID lzma
