@@ -66,6 +66,12 @@ impl App {
         });
         // Пока открыт вопрос об удалении, Esc и щелчок мимо относятся к нему.
         let busy = self.confirm_delete.is_some() || self.dialog.is_some();
+        if (closed || outside || hide) && t.cleanup.as_ref().is_some_and(|r| r.empty()) {
+            t.cleanup = None;
+            if matches!(t.kind, ToolKind::Map { .. }) {
+                done = true;
+            }
+        }
         self.tool = Some(t);
         if done {
             actions.push(Action::CloseTool);
@@ -98,8 +104,12 @@ impl App {
         if let Some(review) = t.cleanup.as_mut().filter(|r| r.visible) {
             match review.show(ui, h) {
                 crate::cleanup::Outcome::Back => {
-                    review.pause();
-                    review.visible = false;
+                    if review.empty() {
+                        t.cleanup = None;
+                    } else {
+                        review.pause();
+                        review.visible = false;
+                    }
                 }
                 crate::cleanup::Outcome::Trash(paths) => {
                     actions.push(Action::Delete { paths, permanent: false });
@@ -142,14 +152,16 @@ impl App {
         let dir = trail.iter().fold(t.root.clone(), |p, n| p.join(n));
         ui.add_space(4.0);
         let files = plural(cur.files, "файл", "файла", "файлов");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{} · {files}", format_size(cur.size))).size(13.0).color(pal.text_dim));
             if let Some(review) = &mut t.cleanup {
                 if ui.button("Продолжить разбор").on_hover_text(review.dir.display().to_string()).clicked() {
                     review.visible = true;
                 }
-                if review.dir != dir
-                    && ui.button("Заменить разбор").on_hover_text("Сбросить прошлый сеанс и разобрать текущую папку").clicked()
+                if ui
+                    .button(if review.dir == dir { "Новый разбор" } else { "Разобрать эту папку" })
+                    .on_hover_text("Заменит прошлый сеанс. Для обновления размеров завершите карту и откройте заново.")
+                    .clicked()
                 {
                     t.cleanup = Some(crate::cleanup::Review::new(&dir, cur));
                 }
