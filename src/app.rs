@@ -436,18 +436,18 @@ impl Tab {
     fn cat_counts_now(&self, show_hidden: bool) -> HashMap<Cat, usize> {
         let q = self.filter.trim().to_lowercase();
         let in_search = self.search.is_some();
-        let mut m = HashMap::new();
+        let mut counts = [0usize; Cat::LIST.len()];
         let now = chrono::Local::now();
         for e in &self.entries {
-            if (show_hidden || !e.hidden) && (in_search || matches_query(&e.name_lc, &q)) && self.want.fits(e, now) {
-                *m.entry(Cat::All).or_insert(0) += 1;
+            if (show_hidden || !e.hidden) && (in_search || q.is_empty() || matches_query(&e.name_lc, &q)) && self.want.fits(e, now) {
+                counts[Cat::All as usize] += 1;
                 let c = Cat::of(e.kind);
                 if c != Cat::All {
-                    *m.entry(c).or_insert(0) += 1;
+                    counts[c as usize] += 1;
                 }
             }
         }
-        m
+        Cat::LIST.into_iter().map(|c| (c, counts[c as usize])).filter(|(_, n)| *n > 0).collect()
     }
 
     pub fn entry_at(&self, vi: usize) -> Option<&Entry> {
@@ -1367,7 +1367,7 @@ impl App {
             o.input_options.line_scroll_speed = speed;
             o.input_options.scroll_zoom_speed = 1.0 / (speed * 5.0);
         });
-        std::thread::spawn(create::load_system);
+
         crate::anim::set_reduced(!platform::animations_enabled());
 
         // До 2.9 настройки лежали в файле eframe — переносим их.
@@ -1510,9 +1510,10 @@ impl App {
             settings_opened: Instant::now(),
         };
         crate::anim::set_reduced(!app.settings.animations || !platform::animations_enabled());
+        #[cfg(not(test))]
         std::thread::spawn(crate::watch::ensure);
         // Если Kometa — проводник по умолчанию, обновляем записи (путь к программе, новые типы вроде ZIP).
-        if app.default_explorer && platform::owns_default_explorer() {
+        if !cfg!(test) && app.default_explorer && platform::owns_default_explorer() {
             std::thread::spawn(|| {
                 if let Err(e) = platform::set_default_explorer(true) {
                     crate::log::write(format!("обновление интеграции: {e}"));
@@ -1541,6 +1542,7 @@ impl App {
             app.open_tab(p);
         }
         app.active = active;
+        std::thread::spawn(create::load_system);
         let first = app.tab().path.clone();
         app.folder_view(&first);
         // Панели прошлого раза, если открылись те же вкладки.
@@ -1673,13 +1675,27 @@ impl App {
         // Просьбы выделить или переименовать относились к прежней папке.
         t.pending_select.clear();
         t.rename_after_load = false;
-        t.entries = Vec::new();
+        let previous = std::mem::take(&mut t.entries);
         t.view = Vec::new();
         t.view_version += 1;
         t.error = None;
         t.scroll_req = Some(0.0);
         self.folder_view(&path);
         self.load(self.active, false);
+        if previous.len() >= 4096 {
+            // At most one pending list. Fall back to local destruction under pressure.
+            static DROP_QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<Vec<Entry>>> = std::sync::OnceLock::new();
+            let queue = DROP_QUEUE.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    for entries in rx {
+                        drop(entries);
+                    }
+                });
+                tx
+            });
+            let _ = queue.try_send(previous);
+        }
         self.tree_reveal(&path);
     }
 
@@ -6157,4 +6173,75 @@ mod interface_tests {
             }
         }
     }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+#[ignore = "requires a dedicated fixture with Data100000"]
+fn navigation_100_cycles() {
+    let root = PathBuf::from(std::env::var_os("STRIZH_NAV_FIXTURE").unwrap());
+    assert!(root.is_absolute());
+    let big = root.join("Data100000");
+    assert!(big.is_dir());
+    let profile = tempfile::tempdir().unwrap();
+    if std::env::var_os("STRIZH_NAV_CHILD").is_none() {
+        std::fs::write(profile.path().join("settings.json"), r#"{"welcomed":true,"instant":false,"update_check":false}"#).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "app::navigation_100_cycles", "--nocapture"])
+            .env("STRIZH_TEST_PROFILE", profile.path())
+            .env("STRIZH_NAV_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert!(std::env::var_os("STRIZH_TEST_PROFILE").is_some());
+    let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let start = Instant::now();
+    let mut app = App::new(&cc, Some(root.clone()), true);
+    let ready = |app: &mut App, p: &Path| {
+        let t = Instant::now();
+        while app.tab().loading_since.is_some() {
+            app.process_messages();
+            assert!(t.elapsed().as_secs() < 60);
+            if app.tab().loading_since.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let tab = app.tab();
+        assert_eq!(tab.path, p);
+        assert!(tab.error.is_none());
+        assert_eq!(tab.view.len(), tab.cat_counts(false)[&Cat::All]);
+        if p == big {
+            assert_eq!(tab.entries.len(), 100000);
+            assert_eq!(tab.view.len(), 100000);
+            assert!(tab.selected.is_empty());
+            assert!(tab.fwd.is_empty());
+            assert_eq!(tab.back.last(), Some(&root));
+        }
+    };
+    ready(&mut app, &root);
+    println!("START {} {}", std::process::id(), start.elapsed().as_micros());
+    app.navigate(big.clone(), true);
+    ready(&mut app, &big);
+    let order = app.tab().view.clone();
+    for i in 1..=100 {
+        let t = Instant::now();
+        app.go_back();
+        let dispatch = t.elapsed().as_micros();
+        ready(&mut app, &root);
+        assert!(app.tab().selected.contains(&big));
+        assert_eq!(app.tab().fwd.last(), Some(&big));
+        let back = t.elapsed().as_micros();
+        let t = Instant::now();
+        app.go_forward();
+        let send = t.elapsed().as_micros();
+        ready(&mut app, &big);
+        let forward = t.elapsed().as_micros();
+        assert_eq!(app.tab().view, order);
+        println!("CYCLE {i} {dispatch} {back} {send} {forward}");
+    }
+    app.go_back();
+    ready(&mut app, &root);
+    std::thread::sleep(std::time::Duration::from_secs(3));
 }

@@ -281,8 +281,10 @@ pub fn read_entries(dir: &Path, folders_only: bool, cancel: impl Fn() -> bool) -
         }
         // DirEntry::metadata на Windows берётся из данных FindNextFile — без лишних системных вызовов.
         let Ok(meta) = de.metadata() else { continue };
-        let name = de.file_name().to_string_lossy().into_owned();
-        let e = Entry::build(de.path(), name, &meta);
+        let path = de.path();
+        let name =
+            path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| de.file_name().to_string_lossy().into_owned());
+        let e = Entry::build(path, name, &meta);
         if !folders_only || e.is_dir {
             out.push(e);
         }

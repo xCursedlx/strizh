@@ -82,6 +82,8 @@ struct Queue {
 }
 
 pub struct Thumbs {
+    startup: Option<(Sender<Done>, Wake)>,
+    check_budget: bool,
     map: HashMap<Key, Slot>,
     queue: Arc<Queue>,
     done: Receiver<Done>,
@@ -156,7 +158,7 @@ type Done = (Key, Option<ColorImage>, Option<u32>);
 const MAX_QUEUE: usize = 256;
 const MAX_ENTRIES: usize = 900;
 /// Предел памяти под миниатюры.
-const MAX_BYTES: usize = 160 << 20;
+const MAX_BYTES: usize = 96 << 20;
 /// Файлы больше этого размера не декодируем (огромные TIFF/PNG).
 pub const MAX_FILE: u64 = 60 << 20;
 
@@ -164,11 +166,7 @@ impl Thumbs {
     pub fn new(wake: Wake) -> Thumbs {
         let queue = Arc::new(Queue { jobs: Mutex::new(Vec::new()), cv: Condvar::new() });
         let (tx, done) = mpsc::channel();
-        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 3);
-        for _ in 0..workers {
-            worker(queue.clone(), tx.clone(), wake.clone(), 0);
-        }
-        Thumbs { map: HashMap::new(), queue, done, pages: HashMap::new() }
+        Thumbs { startup: Some((tx, wake)), check_budget: false, map: HashMap::new(), queue, done, pages: HashMap::new() }
     }
 
     /// Возвращает готовую миниатюру и прогресс её проявления (0..1) или ставит файл в очередь.
@@ -181,6 +179,12 @@ impl Thumbs {
             }
             Some(_) => None,
             None => {
+                if let Some((tx, wake)) = self.startup.take() {
+                    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 3);
+                    for _ in 0..n {
+                        worker(self.queue.clone(), tx.clone(), wake.clone(), 0);
+                    }
+                }
                 self.map.insert(key.clone(), Slot::Pending);
                 let mut jobs = self.queue.jobs.lock().unwrap();
                 jobs.push((key, src));
@@ -213,8 +217,11 @@ impl Thumbs {
                 None => Slot::Failed,
             };
             self.map.insert(key, slot);
+            self.check_budget = true;
         }
-        self.evict();
+        if self.check_budget {
+            self.evict();
+        }
     }
 
     /// Уже готовая миниатюра без постановки в очередь.
@@ -238,6 +245,7 @@ impl Thumbs {
     fn evict(&mut self) {
         let size = |s: &Slot| if let Slot::Ready(t, ..) = s { t.byte_size() } else { 0 };
         let mut total: usize = self.map.values().map(size).sum();
+        self.check_budget = false;
         if total <= MAX_BYTES && self.map.len() <= MAX_ENTRIES {
             return;
         }
@@ -249,7 +257,11 @@ impl Thumbs {
         old.sort_by_key(|x| x.0);
         let recent = std::time::Duration::from_secs(2);
         for (used, k, b) in old {
-            if (total <= MAX_BYTES * 2 / 3 && self.map.len() <= MAX_ENTRIES * 2 / 3) || used.elapsed() < recent {
+            if total <= MAX_BYTES * 2 / 3 && self.map.len() <= MAX_ENTRIES * 2 / 3 {
+                break;
+            }
+            if used.elapsed() < recent {
+                self.check_budget = true;
                 break;
             }
             total -= b;
