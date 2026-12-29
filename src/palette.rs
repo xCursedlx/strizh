@@ -44,6 +44,7 @@ pub enum Cmd {
     Bin,
     SpaceMap,
     ResumeMap,
+    Center,
     Duplicates,
     Shelf,
 }
@@ -67,6 +68,7 @@ pub const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::NewWindow, "Новое окно", "Ctrl+N"),
     (Cmd::Panes, "Две панели рядом", "F8"),
     (Cmd::Bin, "Корзина", ""),
+    (Cmd::Center, "Центр освобождения места на диске", ""),
     (Cmd::ResumeMap, "Продолжить последний разбор места", ""),
     (Cmd::SpaceMap, "Что занимает место в этой папке", ""),
     (Cmd::Duplicates, "Найти одинаковые файлы", ""),

@@ -2194,6 +2194,9 @@ impl App {
                     }),
                 }
             }
+            if menu_item(ui, &pal, Some(glyph::MAP), "Центр освобождения места", "", in_folder) {
+                actions.push(Action::Center(cur.ancestors().last().unwrap_or(&cur).to_owned()));
+            }
             if menu_item(ui, &pal, Some(glyph::MAP), "Что занимает место", "", in_folder) {
                 actions.push(Action::SpaceMap(cur.clone()));
             }
@@ -3628,6 +3631,19 @@ impl App {
                     Margin { left: 32, right: 32, top: 26, bottom: 32 }
                 })
                 .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Центр освобождения места");
+                        for d in drives
+                            .iter()
+                            .filter(|d| matches!(d.kind, crate::platform::DriveKind::Fixed | crate::platform::DriveKind::Removable))
+                        {
+                            if ui.button(format!("Анализ {}  ·  свободно {}", d.path.display(), format_size(d.free))).clicked()
+                            {
+                                actions.push(Action::Center(d.path.clone()));
+                            }
+                        }
+                    });
+                    ui.add_space(10.);
                     let full_w = ui.available_width();
                     let right_w = if full_w > 900.0 && (look.shown("disks") || look.shown("acts")) { 340.0 } else { 0.0 };
                     let left_w = full_w - right_w - if right_w > 0.0 { 24.0 } else { 0.0 };

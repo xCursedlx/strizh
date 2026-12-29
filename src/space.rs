@@ -20,6 +20,8 @@ pub struct Node {
 
 #[derive(Default)]
 pub struct Progress {
+    pub center: Mutex<Option<crate::cleanup::center::Center>>,
+    pub skipped: AtomicUsize,
     pub candidates: crate::cleanup::Candidates,
     pub bytes: AtomicU64,
     pub files: AtomicUsize,
@@ -64,7 +66,10 @@ pub fn scan(root: &Path, pr: &Progress, cancel: &AtomicBool) -> Option<Node> {
                     };
                     let mut files = Vec::new();
                     let mut sub = Vec::new();
-                    for e in crate::fs_model::read_dir_entries(&path).unwrap_or_default() {
+                    for e in crate::fs_model::read_dir_entries(&path).unwrap_or_else(|_| {
+                        pr.skipped.fetch_add(1, Ordering::Relaxed);
+                        Vec::new()
+                    }) {
                         // По ссылкам не ходим: то же место посчиталось бы дважды.
                         if e.is_link {
                             continue;

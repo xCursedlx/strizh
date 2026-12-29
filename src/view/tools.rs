@@ -38,6 +38,7 @@ impl App {
         let Some(mut t) = self.tool.take() else { return };
         let pal = self.pal;
         let title = match t.kind {
+            ToolKind::Map { .. } if t.center => "Центр освобождения места",
             ToolKind::Map { .. } => "Что занимает место",
             ToolKind::Dupes { .. } => "Одинаковые файлы",
         };
@@ -47,11 +48,33 @@ impl App {
         let (closed, outside) = window(ctx, &pal, "tool", t.opened, 1000.0, title, |ui| match &t.kind {
             ToolKind::Map { .. } => {
                 ui.horizontal_wrapped(|ui| {
+                    if ui.button(if t.center { "Карта места" } else { "Центр освобождения места" }).clicked()
+                    {
+                        if let Some(r) = &mut t.cleanup {
+                            r.pause();
+                        }
+                        if let ToolKind::Map { pr, .. } = &t.kind
+                            && let Some(c) = pr.center.lock().unwrap().as_mut()
+                        {
+                            c.pause();
+                        }
+                        t.center = !t.center;
+                    }
                     hide = ui.button("Скрыть").on_hover_text("Продолжить через Ctrl+K до выхода из Стрижа").clicked();
                     done = ui.button("Завершить разбор").on_hover_text("Остановить сканирование и забыть эту карту и сеанс").clicked();
-                    let dir = t.cleanup.as_ref().filter(|r| r.visible).map_or(&t.root, |r| &r.dir);
+                    let dir = t.cleanup.as_ref().filter(|r| !t.center && r.visible).map_or(&t.root, |r| &r.dir);
                     ui.label(RichText::new(short_mid(&dir.display().to_string(), 40)).small()).on_hover_text(dir.display().to_string());
                 });
+                if t.center
+                    && let ToolKind::Map { pr, .. } = &t.kind
+                {
+                    if let Some(c) = pr.center.lock().unwrap().as_mut() {
+                        ScrollArea::vertical().id_salt("center-window").max_height(h - 32.).show(ui, |ui| c.show(ui, h - 32., actions));
+                    } else {
+                        self.scanning(ui, h - 32., format!("Анализ диска · {} файлов", pr.files.load(Ordering::Relaxed)), None);
+                    }
+                    return;
+                }
                 let reviewing = t.cleanup.as_ref().is_some_and(|r| r.visible);
                 if self.space_map(ui, &mut t, h - 32.0, actions) {
                     // Navigating from the map should keep the scan. Sending a selection ends it.
@@ -66,7 +89,7 @@ impl App {
         });
         // Пока открыт вопрос об удалении, Esc и щелчок мимо относятся к нему.
         let busy = self.confirm_delete.is_some() || self.dialog.is_some();
-        if (closed || outside || hide) && t.cleanup.as_ref().is_some_and(|r| r.empty()) {
+        if !t.center && (closed || outside || hide) && t.cleanup.as_ref().is_some_and(|r| r.empty()) {
             t.cleanup = None;
             if matches!(t.kind, ToolKind::Map { .. }) {
                 done = true;

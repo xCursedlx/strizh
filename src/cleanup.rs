@@ -6,6 +6,8 @@ use std::{
     time::SystemTime,
 };
 
+pub mod center;
+
 pub enum Outcome {
     Back,
     Stay,
@@ -120,6 +122,11 @@ impl Candidates {
 }
 
 pub struct Review {
+    category: Option<&'static str>,
+    question: String,
+    preview: bool,
+    rounds: usize,
+    history: Vec<String>,
     deep: bool,
     query: String,
     games_hidden: bool,
@@ -210,7 +217,13 @@ impl Review {
             summary.sort_by_key(|r| std::cmp::Reverse(r.size));
         }
         items.sort_by_key(|i| std::cmp::Reverse(i.size));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            category: None,
+            question: String::new(),
+            preview: false,
+            rounds: 0,
+            history: Vec::new(),
             deep: false,
             query: String::new(),
             games_hidden: false,
@@ -219,7 +232,11 @@ impl Review {
             dir: dir.to_owned(),
             visible: true,
             items,
-            session: format!("{:x}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()),
+            session: format!(
+                "{:x}-{:x}",
+                SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
             input: String::new(),
             message: String::new(),
             confirm: false,
@@ -257,6 +274,18 @@ impl Review {
             && (self.query.is_empty() || r.path.to_string_lossy().to_lowercase().contains(&self.query.to_lowercase()))
     }
     fn prompt(&self) -> String {
+        let prompt = self.base_prompt();
+        if let Some(category) = self.category {
+            return format!(
+                "Категория «{category}». Раунд {}. Уточнение пользователя: {}. Обсуди риск потери данных, обратимость и безопасный способ проверки. Если информации мало, укажи, что уточнить. Сохрани id и session. {}",
+                self.rounds + 1,
+                self.question,
+                prompt
+            );
+        }
+        prompt
+    }
+    fn base_prompt(&self) -> String {
         if !self.summary.is_empty() {
             let marked = self.summary.iter().any(|r| r.marked);
             let rows = self
@@ -279,7 +308,23 @@ impl Review {
                 serde_json::Value::Array(rows)
             );
         }
-        let list = self.items.iter().enumerate().map(|(i, f)| serde_json::json!({"id":i+1,"ext":f.ext,"bytes":f.size})).collect::<Vec<_>>();
+        let list = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let mut row = serde_json::json!({"id":i+1,"ext":f.ext,"bytes":f.size});
+                if self.category.is_some() {
+                    if let Ok(age) = f.modified.elapsed() {
+                        row["days_since_change"] = serde_json::json!(age.as_secs() / 86400);
+                    }
+                    if self.names {
+                        row["name"] = serde_json::json!(f.path.file_name().unwrap_or_default().to_string_lossy());
+                    }
+                }
+                row
+            })
+            .collect::<Vec<_>>();
         format!(
             r#"Помоги проверить место на диске. По расширению нельзя определить ценность файла. Для каждого номера кратко опиши вероятное назначение, риск удаления и что проверить. Не утверждай, что удалять безопасно. Отвечай по-русски, до 300 символов в каждом поле. Верни только JSON без Markdown по образцу {{"session":"{}","items":[{{"id":1,"purpose":"...","effect":"..."}}]}}. Список: {}"#,
             self.session,
@@ -308,13 +353,29 @@ impl Review {
                 return Err("Проверьте номера и длину пояснений");
             }
         }
+        if self.category.is_some() {
+            self.rounds += 1;
+            let mut record = format!("{} · {}", self.rounds, self.question);
+            for n in &reply.items {
+                record.push_str(&format!("\n#{}  {}  {}", n.id, n.purpose, n.effect));
+            }
+            self.history.push(record);
+            if self.history.len() > 8 {
+                self.history.remove(0);
+            }
+            self.question.clear();
+        }
         for i in &mut self.items {
             i.checked = false;
-            i.note = None;
+            if self.category.is_none() {
+                i.note = None;
+            }
         }
         if !self.summary.is_empty() {
             for r in &mut self.summary {
-                r.note = None;
+                if self.category.is_none() {
+                    r.note = None;
+                }
             }
             for n in reply.items {
                 let i = n.id - 1;
@@ -344,7 +405,7 @@ impl Review {
     pub fn show(&mut self, ui: &mut Ui, h: f32) -> Outcome {
         if ui
             .horizontal(|ui| {
-                let back = ui.button("← К карте").clicked();
+                let back = ui.button(if self.category.is_some() { "← Все категории" } else { "← К карте" }).clicked();
                 if !self.summary.is_empty() {
                     ui.strong("Обзор места · без удаления");
                 }
@@ -364,7 +425,36 @@ impl Review {
             return Outcome::Stay;
         }
         if !self.confirm {
-            if overview {
+            if self.category.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.question)
+                            .char_limit(600)
+                            .desired_width(345.)
+                            .hint_text("Вопрос для GPT / Claude · что я могу потерять?"),
+                    );
+                    if ui.button("Риски").clicked() {
+                        self.question = "Что можно потерять и как проверить перед удалением?".into();
+                    }
+                    if ui.button("Восстановление").clicked() {
+                        self.question = "Что сохранить заранее и как вернуть данные?".into();
+                    }
+                });
+                if !self.history.is_empty() {
+                    ui.collapsing(format!("Обсуждение · ответов {}", self.rounds), |ui| {
+                        egui::ScrollArea::vertical().id_salt("responses").max_height(105.).show(ui, |ui| {
+                            for answer in self.history.iter().rev() {
+                                ui.label(answer);
+                                ui.separator();
+                            }
+                        });
+                    });
+                }
+                ui.checkbox(&mut self.names, "Добавить имена в запрос · могут содержать личные данные");
+                ui.small(
+                    "Вопрос копируется целиком. Продолжайте в том же чате. Ответ JSON меняет только пояснения и сбрасывает выбор файлов.",
+                );
+            } else if overview {
                 ui.label("Размеры с подпапками. Галочки выбирают строки для чата. Программы и игры удаляйте через лаунчер или настройки Windows.");
                 ui.checkbox(&mut self.names, "Добавить имена в запрос (могут содержать личные данные)");
             } else if self.deep {
@@ -373,6 +463,14 @@ impl Review {
                 );
             } else {
                 ui.label("Только файлы этой папки. В запросе номера, расширения и размеры. Оценки модели могут быть ошибочны.");
+            }
+            if self.category.is_some() {
+                ui.checkbox(&mut self.preview, "Показать текст запроса перед копированием");
+                if self.preview {
+                    egui::ScrollArea::vertical().max_height(90.).id_salt("preview").show(ui, |ui| {
+                        ui.label(self.prompt());
+                    });
+                }
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("1. Копировать запрос").clicked() {
@@ -393,7 +491,7 @@ impl Review {
         if !self.confirm {
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(200.).hint_text("Фильтр по имени или пути"));
-                if overview {
+                if overview && self.category.is_none() {
                     ui.checkbox(&mut self.games_hidden, "Скрыть игры");
                 }
                 if ui.button("Сбросить фильтр").clicked() {
@@ -476,6 +574,16 @@ impl Review {
                         ui.checkbox(&mut i.checked, egui::RichText::new(title).strong().size(15.));
                     }
                     ui.label(i.path.display().to_string());
+                    if self.category.is_some() && !self.confirm && ui.small_button("Уточнить риск в чате").clicked() {
+                        self.question =
+                            format!("Рассмотри подробнее №{}. Что проверить перед удалением и как восстановить этот файл?", k + 1);
+                        self.message = "Вопрос подготовлен. Скопируйте запрос и отправьте в прежний чат.".into();
+                    }
+                    if self.category.is_some()
+                        && let Ok(age) = i.modified.elapsed()
+                    {
+                        ui.small(format!("Дней с изменения: {}  ·  давность не гарантирует безопасность", age.as_secs() / 86400));
+                    }
                     if let Some(note) = &i.note {
                         ui.push_id(k, |ui| {
                             ui.collapsing("Пояснение и риски", |ui| {

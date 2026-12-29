@@ -1,0 +1,452 @@
+use super::*;
+use crate::{app::Action, space::Progress};
+use egui::{RichText, ScrollArea};
+
+const SECTIONS: [(&str, &str); 12] = [
+    ("Загрузки", "Загруженные файлы могут быть единственными копиями. Проверьте источник и резервную копию."),
+    ("Архивы и образы", "Перед удалением проверьте содержимое и наличие распакованной копии."),
+    ("Установщики", "Сохраните редкие версии и офлайн-установщики. Удаление MSI не удаляет программу."),
+    ("Видео", "Возможна потеря оригиналов. Сверьте резервные копии."),
+    ("Журналы и временные файлы", "Закройте связанные приложения. LOG и TMP могут быть нужны для восстановления."),
+    ("Игры", "Проверьте сохранения и моды. Удаляйте через лаунчер. Определение по папке приблизительное."),
+    ("Программы", "Папка может содержать несколько программ. Используйте штатное удаление Windows."),
+    ("Кэши браузеров и приложений", "Используйте очистку в приложении. Не удаляйте профиль, пароли и данные сайтов."),
+    ("Кэши разработки", "Повторная сборка может потребовать сети. Проверьте офлайн-зависимости и настройки инструментов."),
+    ("Возможные остатки", "Каталоги данных и старые версии могут использоваться. Наличие папки не доказывает удаление программы."),
+    (
+        "Дубликаты",
+        "Сравнение содержимого запустите внизу. Размер показывает объём дополнительных копий в показанных группах. Сохраните хотя бы одну проверенную копию.",
+    ),
+    ("Крупные файлы от 100 МБ", "Среди них бывают системные файлы и рабочие данные. Размер сам по себе не повод для удаления."),
+];
+
+struct Section {
+    rows: Review,
+    size: u64,
+}
+
+pub struct Center {
+    sections: Vec<Section>,
+    active: Option<usize>,
+    root: PathBuf,
+    free: Option<u64>,
+    files: usize,
+    skipped: usize,
+    error: String,
+    plan: bool,
+    refresh: bool,
+}
+
+fn file_group(path: &Path) -> usize {
+    if path.ancestors().skip(1).any(|p| p.file_name().is_some_and(|s| s.eq_ignore_ascii_case("Downloads") || s == "Загрузки")) {
+        return 0;
+    }
+    match path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str() {
+        "zip" | "7z" | "rar" | "iso" => 1,
+        "msi" => 2,
+        "log" | "tmp" => 4,
+        _ => 3,
+    }
+}
+
+fn folder_group(path: &Path) -> Option<usize> {
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let owner = parent.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    if library(parent) {
+        return Some(5);
+    }
+    if matches!(name.as_str(), "npm-cache" | "_cacache" | "nugetfallbackfolder" | "pub-cache" | "yarn-cache")
+        || matches!(
+            (owner.as_str(), name.as_str()),
+            (".gradle", "caches")
+                | (".cargo", "registry")
+                | (".nuget", "packages")
+                | ("pip", "cache")
+                | ("yarn", "cache")
+                | ("go", "build-cache")
+        )
+    {
+        return Some(8);
+    }
+    if matches!(name.as_str(), "cache" | "cache2" | "code cache" | "gpucache" | "shadercache" | "dxcache" | "glcache" | "d3dscache") {
+        return Some(7);
+    }
+    if matches!(owner.as_str(), "program files" | "program files (x86)") {
+        return Some(6);
+    }
+    if matches!(owner.as_str(), "roaming" | "local" | "locallow" | "programdata") || name.ends_with(".old") || name == "windows.old" {
+        return Some(9);
+    }
+    None
+}
+
+impl Center {
+    pub fn build(root: &Path, tree: &Node, pr: &Progress) -> Self {
+        let mut sections: Vec<_> = SECTIONS
+            .iter()
+            .map(|(name, _)| {
+                let mut rows = Review::new(root, &Node::default());
+                rows.category = Some(name);
+                Section { rows, size: 0 }
+            })
+            .collect();
+        let mut ranked: Vec<_> = pr.candidates.0.lock().unwrap().iter().cloned().collect();
+        ranked.sort();
+        for std::cmp::Reverse((size, path, modified)) in ranked {
+            if path.ancestors().skip(1).any(|p| matches!(folder_group(p), Some(5..=9))) {
+                continue;
+            }
+            let group = file_group(&path);
+            let section = &mut sections[group];
+            if section.rows.items.len() >= 60 || path.parent().is_none_or(|p| p.parent().is_none()) {
+                continue;
+            }
+            let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            section.rows.items.push(Item { path, size, modified, ext, checked: false, note: None });
+            section.size += size;
+        }
+        let mut stack = vec![(root.to_owned(), tree)];
+        while let Some((dir, node)) = stack.pop() {
+            for child in node.kids.iter().filter(|n| !n.is_dir && !n.rest && n.size >= 100 << 20) {
+                sections[11].rows.summary.push(Summary {
+                    path: dir.join(&child.name),
+                    size: child.size,
+                    files: 1,
+                    kind: "Крупный файл",
+                    marked: false,
+                    note: None,
+                });
+            }
+            for child in node.kids.iter().filter(|n| n.is_dir && n.size > 0) {
+                let path = dir.join(&child.name);
+                if let Some(i) = folder_group(&path) {
+                    sections[i].rows.summary.push(Summary {
+                        path: path.clone(),
+                        size: child.size,
+                        files: child.files,
+                        kind: SECTIONS[i].0,
+                        marked: false,
+                        note: None,
+                    });
+                }
+                stack.push((path, child));
+            }
+        }
+        for section in &mut sections {
+            section.rows.summary.sort_by_key(|r| std::cmp::Reverse(r.size));
+            section.rows.summary.truncate(60);
+            section.size += section.rows.summary.iter().map(|r| r.size).sum::<u64>();
+        }
+        Self {
+            sections,
+            active: None,
+            root: root.to_owned(),
+            free: crate::platform::free_space(root),
+            files: tree.files,
+            skipped: pr.skipped.load(std::sync::atomic::Ordering::Relaxed),
+            error: String::new(),
+            plan: false,
+            refresh: false,
+        }
+    }
+
+    pub fn duplicates(&mut self, groups: &[crate::dupes::Group]) {
+        let mut rows = Review::new(&self.root, &Node::default());
+        rows.category = Some(SECTIONS[10].0);
+        for g in groups.iter().take(60) {
+            if let Some(first) = g.files.first() {
+                rows.summary.push(Summary {
+                    path: first.path.clone(),
+                    size: g.waste(),
+                    files: g.files.len(),
+                    kind: "Группа копий",
+                    marked: false,
+                    note: None,
+                });
+            }
+        }
+        let size = rows.summary.iter().map(|r| r.size).sum();
+        self.sections[10] = Section { rows, size };
+    }
+    fn checked_paths(&self) -> Option<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for section in &self.sections {
+            if section.rows.items.iter().any(|i| i.checked) {
+                paths.extend(section.rows.selected()?);
+            }
+        }
+        (!paths.is_empty()).then_some(paths)
+    }
+    pub fn pause(&mut self) {
+        self.plan = false;
+        self.refresh = false;
+        if let Some(i) = self.active {
+            self.sections[i].rows.confirm = false;
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, h: f32, actions: &mut Vec<Action>) {
+        if self.plan {
+            ui.heading("Сводный выбор · отправка в Корзину");
+            ui.label("Проверьте каждый путь. При предложении удалить навсегда откажитесь. Корзина не очищается автоматически.");
+            let checked: Vec<_> = self.sections.iter().flat_map(|s| &s.rows.items).filter(|i| i.checked).collect();
+            ui.strong(format!("Файлов {}  ·  {}", checked.len(), format_size(checked.iter().map(|i| i.size).sum())));
+            ScrollArea::vertical().id_salt("plan").max_height((h - 140.).max(95.)).show(ui, |ui| {
+                for i in checked {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format_size(i.size));
+                        ui.label(i.path.display().to_string());
+                    });
+                    ui.separator();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Изменить выбор").clicked() {
+                    self.plan = false;
+                }
+                if ui.button("Отправить в Корзину").clicked() {
+                    self.plan = false;
+                    if let Some(paths) = self.checked_paths() {
+                        for s in &mut self.sections {
+                            for i in &mut s.rows.items {
+                                i.checked = false;
+                            }
+                        }
+                        self.error = "Показан снимок до операции. Пересчитайте диск для обновления.".into();
+                        actions.push(Action::HideTool);
+                        actions.push(Action::Delete { paths, permanent: false });
+                    } else {
+                        self.error = "Один из файлов изменён или недоступен. Ничего не отправлено. Пересчитайте диск.".into();
+                    }
+                }
+            });
+            return;
+        }
+        if let Some(i) = self.active {
+            let review = &mut self.sections[i].rows;
+            ui.heading(SECTIONS[i].0);
+            ui.label(SECTIONS[i].1);
+            let result = ui.push_id(&review.session.clone(), |ui| review.show(ui, h - 75.)).inner;
+            match result {
+                Outcome::Back => {
+                    self.pause();
+                    self.active = None;
+                }
+                Outcome::Trash(paths) => {
+                    review.confirm = false;
+                    for item in &mut review.items {
+                        item.checked = false;
+                    }
+                    review.message = "Список отражает момент сканирования. После операции пересчитайте диск.".into();
+                    actions.push(Action::HideTool);
+                    actions.push(Action::Delete { paths, permanent: false });
+                }
+                Outcome::Stay => {}
+            }
+            return;
+        }
+        let free = self.free.map(format_size).unwrap_or_else(|| "—".into());
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(format!("Свободно {free}"));
+            ui.label(format!("На момент анализа   ·   Файлов {}   ·   Недоступных папок {}", self.files, self.skipped));
+            if ui.button("Пересчитать").on_hover_text("Начать новый обход и завершить все обсуждения этого диска").clicked()
+            {
+                self.refresh = true;
+            }
+        });
+        if self.refresh {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Пересчёт сбросит выбор и обсуждения.");
+                if ui.button("Отмена").clicked() {
+                    self.refresh = false;
+                }
+                if ui.button("Начать заново").clicked() {
+                    actions.push(Action::CloseTool);
+                    actions.push(Action::Center(self.root.clone()));
+                }
+            });
+        }
+        ui.weak("До 60 записей на категорию. Папки могут пересекаться. Занятый объём не равен выигрышу места.");
+        let chosen = self.sections.iter().flat_map(|s| &s.rows.items).filter(|i| i.checked).map(|i| i.size).sum();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Отмечено в категориях файлов  ·  {}", format_size(chosen)));
+            if ui.add_enabled(chosen > 0, egui::Button::new("Проверить весь выбор")).clicked() {
+                self.plan = true;
+            }
+            if ui.button("Снять все отметки").clicked() {
+                for s in &mut self.sections {
+                    for i in &mut s.rows.items {
+                        i.checked = false;
+                    }
+                    for r in &mut s.rows.summary {
+                        r.marked = false;
+                    }
+                }
+            }
+        });
+        if !self.error.is_empty() {
+            ui.label(&self.error);
+        }
+        ScrollArea::vertical().id_salt("center").max_height((h - 94.).max(100.)).show(ui, |ui| {
+            let largest = self.sections.iter().map(|s| s.size).max().unwrap_or(1).max(1);
+            for (i, s) in self.sections.iter().enumerate() {
+                if i == 0 {
+                    ui.heading("Проверить файлы");
+                }
+                if i == 5 {
+                    ui.add_space(8.);
+                    ui.heading("Программы и данные  ·  только обзор");
+                }
+                let count = s.rows.items.len() + s.rows.summary.len();
+                ui.push_id(i, |ui| {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            let accent = ui.visuals().hyperlink_color;
+                            ui.add_sized(
+                                [100., 24.],
+                                egui::Label::new(RichText::new(format_size(s.size)).size(16.).strong().color(accent)),
+                            );
+                            if ui.add_enabled(count > 0, egui::Button::new(RichText::new(SECTIONS[i].0).strong())).clicked() {
+                                self.active = Some(i);
+                            }
+                            ui.weak(format!("Записей {count}"));
+                            if s.rows.rounds > 0 {
+                                ui.label(format!("Ответов {}", s.rows.rounds));
+                            }
+                            if i == 6 && ui.button("Приложения Windows").clicked() {
+                                if let Err(e) = crate::platform::open_url("ms-settings:appsfeatures") {
+                                    self.error = e;
+                                }
+                            }
+                        });
+                        if s.size > 0 {
+                            ui.add(
+                                egui::ProgressBar::new(s.size as f32 / largest as f32)
+                                    .desired_height(4.)
+                                    .desired_width(ui.available_width()),
+                            );
+                        }
+                        ui.small(SECTIONS[i].1);
+                    });
+                });
+            }
+            ui.add_space(8.);
+            ui.heading("Дополнительная проверка");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Искать дубликаты от 100 МБ").clicked() {
+                    actions.push(Action::HideTool);
+                    actions.push(Action::FindDuplicates { root: self.root.clone(), min: 100 << 20 });
+                }
+                if ui.button("Корзина").clicked() {
+                    actions.push(Action::HideTool);
+                    actions.push(Action::OpenBin);
+                }
+                if ui.button("Память Windows").clicked() {
+                    if let Err(e) = crate::platform::open_url("ms-settings:storagesense") {
+                        self.error = e;
+                    }
+                }
+            });
+            ui.weak("Сравнение дубликатов читает файлы отдельно. Скрытый центр доступен через Ctrl+K.");
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn sample() -> (tempfile::TempDir, Center) {
+        let t = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        for f in [
+            "Users/Q/Downloads/a.zip",
+            "Data/b.zip",
+            "Data/c.iso",
+            "Data/setup.msi",
+            "Data/v.mp4",
+            "Data/d.log",
+            "Games/Orbit/data.tmp",
+            "Program Files/App/cache.tmp",
+            "Users/Q/AppData/Local/Browser/Cache/x",
+            "Users/Q/.gradle/caches/p",
+            "Users/Q/AppData/Roaming/Old/settings",
+            "Windows/log.tmp",
+        ] {
+            let path = t.path().join(f);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"contents").unwrap();
+        }
+        let pr = Progress::default();
+        let mut node = crate::space::scan(t.path(), &pr, &Default::default()).unwrap();
+        node.kids.push(Node { name: "big.bin".into(), size: 101 << 20, files: 1, ..Default::default() });
+        let c = Center::build(t.path(), &node, &pr);
+        (t, c)
+    }
+
+    #[test]
+    fn center_categories_and_plan() {
+        let (t, mut c) = sample();
+        let sessions: std::collections::HashSet<_> = c.sections.iter().map(|s| &s.rows.session).collect();
+        assert_eq!(sessions.len(), SECTIONS.len());
+        assert_eq!(c.sections.iter().take(5).map(|s| s.rows.items.len()).sum::<usize>(), 6);
+        for i in [5, 6, 7, 8, 9, 11] {
+            assert!(!c.sections[i].rows.summary.is_empty(), "{i}");
+            c.sections[i].rows.summary[0].marked = true;
+        }
+        assert!(c.checked_paths().is_none());
+        for i in [0, 1] {
+            c.sections[i].rows.items[0].checked = true;
+        }
+        assert_eq!(c.checked_paths().unwrap().len(), 2);
+        fs::write(t.path().join("Users/Q/Downloads/a.zip"), b"changed").unwrap();
+        assert!(c.checked_paths().is_none());
+        assert!(t.path().join("Data/b.zip").is_file());
+        c.plan = true;
+        c.pause();
+        assert!(!c.plan);
+    }
+
+    #[test]
+    fn discussion_is_local_scoped_and_reversible() {
+        let (_t, mut c) = sample();
+        let wrong = c.sections[2].rows.session.clone();
+        let r = &mut c.sections[1].rows;
+        let reply =
+            |session: &str, id: usize| serde_json::json!({"session":session,"items":[{"id":id,"purpose":"p","effect":"e"}]}).to_string();
+        assert!(!r.prompt().contains("b.zip"));
+        r.input = reply(&wrong, 1);
+        assert!(r.import().is_err());
+        r.input = reply(&r.session, 1);
+        r.import().unwrap();
+        r.items[0].checked = true;
+        r.question = "Что сохранить?".into();
+        assert!(r.prompt().contains("Что сохранить?") && r.prompt().contains("Раунд 2"));
+        r.input = reply(&r.session, 2);
+        r.import().unwrap();
+        assert!(r.items.iter().all(|i| i.note.is_some() && !i.checked));
+        assert_eq!(r.history.len(), 2);
+        r.names = true;
+        assert!(r.prompt().contains("b.zip") && !r.prompt().contains("Data"));
+        for _ in 0..10 {
+            r.input = reply(&r.session, 1);
+            r.import().unwrap();
+        }
+        assert_eq!(r.history.len(), 8);
+    }
+
+    #[test]
+    fn center_render_pages() {
+        let (_t, mut c) = sample();
+        let ctx = egui::Context::default();
+        for page in [None, Some(0), Some(5), Some(8)] {
+            c.active = page;
+            let mut actions = vec![];
+            let mut out = ctx.run_ui(Default::default(), |ui| c.show(ui, 480., &mut actions));
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty() && actions.is_empty());
+        }
+    }
+}

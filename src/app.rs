@@ -650,6 +650,7 @@ pub fn time_left(bytes: u64, speed: f64) -> String {
 
 /// Окна «Что занимает место» и «Одинаковые файлы».
 pub struct Tool {
+    pub center: bool,
     pub cleanup: Option<crate::cleanup::Review>,
     pub serial: u64,
     pub root: PathBuf,
@@ -801,6 +802,7 @@ pub enum Action {
     /// Вернуть из корзины; пустой список — всё.
     Restore(Vec<PathBuf>),
     EmptyBin,
+    Center(PathBuf),
     SpaceMap(PathBuf),
     FindDuplicates {
         root: PathBuf,
@@ -2286,7 +2288,13 @@ impl App {
                     }
                 }
                 Msg::Duplicates { serial, groups: got } => {
-                    if let Some(Tool { kind: ToolKind::Dupes { groups, .. }, .. }) = self.tool.as_mut().filter(|t| t.serial == serial) {
+                    if let Some(Tool { root, kind: ToolKind::Dupes { groups, .. }, .. }) = self.tool.as_mut().filter(|t| t.serial == serial)
+                    {
+                        if let Some(Tool { kind: ToolKind::Map { pr, .. }, .. }) = self.parked_maps.iter().find(|t| t.root == *root)
+                            && let Some(center) = pr.center.lock().unwrap().as_mut()
+                        {
+                            center.duplicates(&got);
+                        }
                         *groups = Some(got);
                     }
                 }
@@ -3377,7 +3385,15 @@ impl App {
         }
         self.tool_serial += 1;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.tool = Some(Tool { cleanup: None, serial: self.tool_serial, root, opened: Instant::now(), cancel: cancel.clone(), kind });
+        self.tool = Some(Tool {
+            center: false,
+            cleanup: None,
+            serial: self.tool_serial,
+            root,
+            opened: Instant::now(),
+            cancel: cancel.clone(),
+            kind,
+        });
         (self.tool_serial, cancel)
     }
 
@@ -3902,6 +3918,16 @@ impl App {
                     self.toast("Нет скрытых карт. Откройте «Что занимает место»", false);
                 }
             }
+            Action::Center(root) => {
+                if platform::is_remote(&root) {
+                    self.toast("Выберите локальный диск", true);
+                    return;
+                }
+                self.apply(Action::SpaceMap(root), ctx);
+                if let Some(t) = &mut self.tool {
+                    t.center = true;
+                }
+            }
             Action::SpaceMap(root) => {
                 if let Some(i) = self.parked_maps.iter().position(|t| t.root == root) {
                     let mut t = self.parked_maps.remove(i);
@@ -3925,6 +3951,7 @@ impl App {
                     let mut t = self.parked_maps.remove(i);
                     if let ToolKind::Map { trail, .. } = &mut t.kind {
                         *trail = parts;
+                        t.center = false;
                     }
                     if let Some(r) = &mut t.cleanup {
                         r.visible = r.dir == root;
@@ -3943,6 +3970,12 @@ impl App {
                 let (tx, wake) = (self.tx.clone(), self.wake.clone());
                 std::thread::spawn(move || {
                     let node = crate::space::scan(&root, &pr, &t.1);
+                    if let Some(tree) = &node
+                        && !t.1.load(Ordering::Relaxed)
+                    {
+                        let center = crate::cleanup::center::Center::build(&root, tree, &pr);
+                        *pr.center.lock().unwrap() = Some(center);
+                    }
                     let _ = tx.send(Msg::Mapped { serial: t.0, node });
                     wake();
                 });
@@ -3967,6 +4000,11 @@ impl App {
                     if matches!(t.kind, ToolKind::Map { .. }) {
                         if let Some(review) = &mut t.cleanup {
                             review.pause();
+                        }
+                        if let ToolKind::Map { pr, .. } = &t.kind
+                            && let Some(center) = pr.center.lock().unwrap().as_mut()
+                        {
+                            center.pause();
                         }
                         self.parked_maps.push(t);
                         self.toast("Карта скрыта до выхода из Стрижа. Ctrl+K → Продолжить последний разбор", false);
@@ -5038,6 +5076,18 @@ impl App {
             Cmd::NewWindow => Action::NewWindow,
             Cmd::Panes => Action::ToggleSplit,
             Cmd::Bin => Action::OpenBin,
+            Cmd::Center => {
+                if let Some(d) = self
+                    .drives
+                    .iter()
+                    .find(|d| cur.starts_with(&d.path) && matches!(d.kind, platform::DriveKind::Fixed | platform::DriveKind::Removable))
+                {
+                    Action::Center(d.path.clone())
+                } else {
+                    self.toast("Выберите диск на главной странице", false);
+                    return;
+                }
+            }
             Cmd::ResumeMap => Action::ResumeMap,
             Cmd::SpaceMap => Action::SpaceMap(cur),
             Cmd::Duplicates => Action::FindDuplicates { root: cur, min: 100 << 10 },
