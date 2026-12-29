@@ -405,7 +405,7 @@ impl Review {
     pub fn show(&mut self, ui: &mut Ui, h: f32) -> Outcome {
         if ui
             .horizontal(|ui| {
-                let back = ui.button(if self.category.is_some() { "← Все категории" } else { "← К карте" }).clicked();
+                let back = self.category.is_none() && ui.button("← К карте").clicked();
                 if !self.summary.is_empty() {
                     ui.strong("Обзор места · без удаления");
                 }
@@ -516,7 +516,12 @@ impl Review {
                 }
             });
             let peak = self.summary.first().map_or(1, |r| r.size.max(1));
-            egui::ScrollArea::vertical().id_salt(("overview", &self.session)).max_height((h - 208.).max(70.)).show(ui, |ui| {
+            let area = if self.category.is_some() {
+                egui::ScrollArea::neither()
+            } else {
+                egui::ScrollArea::vertical().max_height((h - 208.).max(70.))
+            };
+            area.id_salt(("overview", &self.session)).show(ui, |ui| {
                 for (idx, r) in self.summary.iter_mut().enumerate() {
                     if !r.marked
                         && ((self.games_hidden && r.kind == "Возможная игра")
@@ -559,43 +564,43 @@ impl Review {
             });
             return Outcome::Stay;
         }
-        egui::ScrollArea::vertical().id_salt(("cleanup", self.confirm)).max_height((h - 148.).max(90.)).auto_shrink([false, true]).show(
-            ui,
-            |ui| {
-                for (k, i) in self.items.iter_mut().enumerate() {
-                    if !i.checked && (self.confirm || (!query.is_empty() && !i.path.to_string_lossy().to_lowercase().contains(&query))) {
-                        continue;
-                    }
-                    let title =
-                        format!("#{}   {}   {}", k + 1, format_size(i.size), i.path.file_name().unwrap_or_default().to_string_lossy());
-                    if self.confirm {
-                        ui.strong(title);
-                    } else {
-                        ui.checkbox(&mut i.checked, egui::RichText::new(title).strong().size(15.));
-                    }
-                    ui.label(i.path.display().to_string());
-                    if self.category.is_some() && !self.confirm && ui.small_button("Уточнить риск в чате").clicked() {
-                        self.question =
-                            format!("Рассмотри подробнее №{}. Что проверить перед удалением и как восстановить этот файл?", k + 1);
-                        self.message = "Вопрос подготовлен. Скопируйте запрос и отправьте в прежний чат.".into();
-                    }
-                    if self.category.is_some()
-                        && let Ok(age) = i.modified.elapsed()
-                    {
-                        ui.small(format!("Дней с изменения: {}  ·  давность не гарантирует безопасность", age.as_secs() / 86400));
-                    }
-                    if let Some(note) = &i.note {
-                        ui.push_id(k, |ui| {
-                            ui.collapsing("Пояснение и риски", |ui| {
-                                ui.label(&note.purpose);
-                                ui.label(&note.effect);
-                            });
-                        });
-                    }
-                    ui.separator();
+        let area = if self.category.is_some() {
+            egui::ScrollArea::neither()
+        } else {
+            egui::ScrollArea::vertical().max_height((h - 148.).max(90.))
+        };
+        area.id_salt(("cleanup", self.confirm)).auto_shrink([false, true]).show(ui, |ui| {
+            for (k, i) in self.items.iter_mut().enumerate() {
+                if !i.checked && (self.confirm || (!query.is_empty() && !i.path.to_string_lossy().to_lowercase().contains(&query))) {
+                    continue;
                 }
-            },
-        );
+                let title = format!("#{}   {}   {}", k + 1, format_size(i.size), i.path.file_name().unwrap_or_default().to_string_lossy());
+                if self.confirm {
+                    ui.strong(title);
+                } else {
+                    ui.checkbox(&mut i.checked, egui::RichText::new(title).strong().size(15.));
+                }
+                ui.label(i.path.display().to_string());
+                if self.category.is_some() && !self.confirm && ui.small_button("Уточнить риск в чате").clicked() {
+                    self.question = format!("Рассмотри подробнее №{}. Что проверить перед удалением и как восстановить этот файл?", k + 1);
+                    self.message = "Вопрос подготовлен. Скопируйте запрос и отправьте в прежний чат.".into();
+                }
+                if self.category.is_some()
+                    && let Ok(age) = i.modified.elapsed()
+                {
+                    ui.small(format!("Дней с изменения: {}  ·  давность не гарантирует безопасность", age.as_secs() / 86400));
+                }
+                if let Some(note) = &i.note {
+                    ui.push_id(k, |ui| {
+                        ui.collapsing("Пояснение и риски", |ui| {
+                            ui.label(&note.purpose);
+                            ui.label(&note.effect);
+                        });
+                    });
+                }
+                ui.separator();
+            }
+        });
         let mut out = Outcome::Stay;
         ui.horizontal_wrapped(|ui| {
             let n = self.items.iter().filter(|i| i.checked).count();

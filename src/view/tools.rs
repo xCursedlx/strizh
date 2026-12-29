@@ -69,7 +69,8 @@ impl App {
                     && let ToolKind::Map { pr, .. } = &t.kind
                 {
                     if let Some(c) = pr.center.lock().unwrap().as_mut() {
-                        ScrollArea::vertical().id_salt("center-window").max_height(h - 32.).show(ui, |ui| c.show(ui, h - 32., actions));
+                        ui.separator();
+                        c.show(ui, (h - 42.).max(180.), actions);
                     } else {
                         self.scanning(ui, h - 32., format!("Анализ диска · {} файлов", pr.files.load(Ordering::Relaxed)), None);
                     }

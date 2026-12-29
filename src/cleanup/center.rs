@@ -12,7 +12,7 @@ const SECTIONS: [(&str, &str); 12] = [
     ("Программы", "Папка может содержать несколько программ. Используйте штатное удаление Windows."),
     ("Кэши браузеров и приложений", "Используйте очистку в приложении. Не удаляйте профиль, пароли и данные сайтов."),
     ("Кэши разработки", "Повторная сборка может потребовать сети. Проверьте офлайн-зависимости и настройки инструментов."),
-    ("Возможные остатки", "Каталоги данных и старые версии могут использоваться. Наличие папки не доказывает удаление программы."),
+    ("Данные приложений", "Включая активные профили. Для проверки остатков сначала выясните, установлена ли программа."),
     (
         "Дубликаты",
         "Сравнение содержимого запустите внизу. Размер показывает объём дополнительных копий в показанных группах. Сохраните хотя бы одну проверенную копию.",
@@ -33,6 +33,7 @@ pub struct Center {
     files: usize,
     skipped: usize,
     error: String,
+    group: usize,
     plan: bool,
     refresh: bool,
 }
@@ -146,6 +147,7 @@ impl Center {
             files: tree.files,
             skipped: pr.skipped.load(std::sync::atomic::Ordering::Relaxed),
             error: String::new(),
+            group: 0,
             plan: false,
             refresh: false,
         }
@@ -187,12 +189,177 @@ impl Center {
     }
 
     pub fn show(&mut self, ui: &mut Ui, h: f32, actions: &mut Vec<Action>) {
+        let top = ui.cursor().min.y;
+        ui.set_min_height(h);
+        if self.active.is_some() || self.plan {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("← Все категории").clicked() {
+                    self.pause();
+                    self.active = None;
+                }
+                if let Some(i) = self.active {
+                    ui.heading(SECTIONS[i].0);
+                } else if self.plan {
+                    ui.heading("Проверка выбора");
+                }
+            });
+        }
+        let title_height = ui.cursor().min.y - top;
+        if self.active.is_some() || self.plan {
+            let key = (self.active, self.plan, self.active.is_some_and(|i| self.sections[i].rows.confirm));
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt(("center-detail", key))
+                .max_height((h - title_height).max(85.))
+                .show(ui, |ui| {
+                    self.detail(ui, h, actions);
+                });
+            return;
+        }
+        let free = self.free.map(format_size).unwrap_or_else(|| "—".into());
+        let chosen: u64 = self.sections[..5].iter().flat_map(|s| &s.rows.items).filter(|i| i.checked).map(|i| i.size).sum();
+        let volume: u64 = self.sections[..5].iter().map(|s| s.size).sum();
+        let accent = ui.visuals().hyperlink_color;
+        ui.horizontal_wrapped(|ui| {
+            for (name, value) in [("Свободно", free), ("Файлы для проверки", format_size(volume)), ("Ваш выбор", format_size(chosen))]
+            {
+                ui.vertical(|ui| {
+                    ui.small(name);
+                    ui.label(RichText::new(value).size(20.).strong().color(accent));
+                });
+                ui.add_space(12.);
+            }
+            if ui.add_enabled(chosen > 0, egui::Button::new("Проверить весь выбор")).clicked() {
+                self.plan = true;
+            }
+            if ui.button("Пересчитать").clicked() {
+                self.refresh = true;
+            }
+        });
+        if self.refresh {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Сбросить выбор и обсуждения?");
+                if ui.button("Отмена").clicked() {
+                    self.refresh = false;
+                }
+                if ui.button("Начать заново").clicked() {
+                    actions.push(Action::CloseTool);
+                    actions.push(Action::Center(self.root.clone()));
+                }
+            });
+        }
+        ui.add_space(6.);
+        ui.horizontal_wrapped(|ui| {
+            for (idx, name) in ["Файлы", "Игры и программы", "Кэши и профили", "Дубликаты и диски"].iter().enumerate()
+            {
+                if ui.selectable_label(self.group == idx, RichText::new(*name).strong()).clicked() {
+                    self.group = idx;
+                }
+            }
+        });
+        ui.separator();
+        let room = (h - (ui.cursor().min.y - top)).max(75.);
+        ScrollArea::vertical().id_salt(("center-categories", self.group)).auto_shrink([false, false]).max_height(room).show(ui, |ui| {
+            let (range, hint) = match self.group {
+                0 => (0..5, "Отметьте файлы по категориям. Перед отправкой в Корзину проверьте весь выбор."),
+                1 => (5..7, "Только обзор. Для удаления используйте лаунчер или настройки Windows."),
+                2 => (7..10, "Только обзор. Кэш может быть частью профиля. Не складывайте объёмы папок."),
+                _ => (10..12, "Сначала сравните содержимое файлов. Дополнительные копии могут быть нужны разным программам."),
+            };
+            ui.label(hint);
+            if self.group == 3 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Сравнить файлы от 100 МБ").clicked() {
+                        actions.push(Action::HideTool);
+                        actions.push(Action::FindDuplicates { root: self.root.clone(), min: 100 << 20 });
+                    }
+                    if ui.button("Корзина").clicked() {
+                        actions.push(Action::HideTool);
+                        actions.push(Action::OpenBin);
+                    }
+                    if ui.button("Память Windows").clicked()
+                        && let Err(e) = crate::platform::open_url("ms-settings:storagesense")
+                    {
+                        self.error = e;
+                    }
+                });
+            }
+            if self.group == 1
+                && ui.button("Приложения Windows").clicked()
+                && let Err(e) = crate::platform::open_url("ms-settings:appsfeatures")
+            {
+                self.error = e;
+            }
+            if !self.error.is_empty() {
+                ui.colored_label(ui.visuals().warn_fg_color, &self.error);
+            }
+            let peak = self.sections[range.clone()].iter().map(|s| s.size).max().unwrap_or(1).max(1);
+            let mut ids = range.collect::<Vec<_>>();
+            ids.sort_by_key(|i| std::cmp::Reverse(self.sections[*i].size));
+            for i in ids {
+                let s = &self.sections[i];
+                let count = s.rows.items.len() + s.rows.summary.len();
+                ui.add_space(4.);
+                ui.push_id(i, |ui| {
+                    let frame = egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(10.).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(SECTIONS[i].0).strong().size(16.));
+                            ui.weak(format!("Записей {count}"));
+                            if s.rows.rounds > 0 {
+                                ui.small(format!("Ответов {}", s.rows.rounds));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(format_size(s.size)).strong().size(17.).color(accent));
+                                if count > 0 {
+                                    ui.label(if i < 5 { "Выбрать  ›" } else { "Изучить  ›" });
+                                }
+                            });
+                        });
+                        if count > 0 {
+                            ui.add(
+                                egui::ProgressBar::new(s.size as f32 / peak as f32)
+                                    .desired_width(ui.available_width())
+                                    .desired_height(4.)
+                                    .fill(accent),
+                            );
+                        }
+                        ui.small(SECTIONS[i].1);
+                    });
+                    if count > 0
+                        && ui
+                            .interact(frame.response.rect, ui.scope_id().with("section"), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        self.active = Some(i);
+                    }
+                });
+            }
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("Файлов {}  ·  Недоступных папок {}  ·  До 60 записей на категорию", self.files, self.skipped));
+                if ui.button("Снять все отметки").clicked() {
+                    for s in &mut self.sections {
+                        for i in &mut s.rows.items {
+                            i.checked = false;
+                        }
+                        for r in &mut s.rows.summary {
+                            r.marked = false;
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn detail(&mut self, ui: &mut Ui, h: f32, actions: &mut Vec<Action>) {
         if self.plan {
             ui.heading("Сводный выбор · отправка в Корзину");
             ui.label("Проверьте каждый путь. При предложении удалить навсегда откажитесь. Корзина не очищается автоматически.");
             let checked: Vec<_> = self.sections.iter().flat_map(|s| &s.rows.items).filter(|i| i.checked).collect();
             ui.strong(format!("Файлов {}  ·  {}", checked.len(), format_size(checked.iter().map(|i| i.size).sum())));
-            ScrollArea::vertical().id_salt("plan").max_height((h - 140.).max(95.)).show(ui, |ui| {
+            ui.vertical(|ui| {
                 for i in checked {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(format_size(i.size));
@@ -225,7 +392,7 @@ impl Center {
         }
         if let Some(i) = self.active {
             let review = &mut self.sections[i].rows;
-            ui.heading(SECTIONS[i].0);
+
             ui.label(SECTIONS[i].1);
             let result = ui.push_id(&review.session.clone(), |ui| review.show(ui, h - 75.)).inner;
             match result {
@@ -246,111 +413,6 @@ impl Center {
             }
             return;
         }
-        let free = self.free.map(format_size).unwrap_or_else(|| "—".into());
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(format!("Свободно {free}"));
-            ui.label(format!("На момент анализа   ·   Файлов {}   ·   Недоступных папок {}", self.files, self.skipped));
-            if ui.button("Пересчитать").on_hover_text("Начать новый обход и завершить все обсуждения этого диска").clicked()
-            {
-                self.refresh = true;
-            }
-        });
-        if self.refresh {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Пересчёт сбросит выбор и обсуждения.");
-                if ui.button("Отмена").clicked() {
-                    self.refresh = false;
-                }
-                if ui.button("Начать заново").clicked() {
-                    actions.push(Action::CloseTool);
-                    actions.push(Action::Center(self.root.clone()));
-                }
-            });
-        }
-        ui.weak("До 60 записей на категорию. Папки могут пересекаться. Занятый объём не равен выигрышу места.");
-        let chosen = self.sections.iter().flat_map(|s| &s.rows.items).filter(|i| i.checked).map(|i| i.size).sum();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("Отмечено в категориях файлов  ·  {}", format_size(chosen)));
-            if ui.add_enabled(chosen > 0, egui::Button::new("Проверить весь выбор")).clicked() {
-                self.plan = true;
-            }
-            if ui.button("Снять все отметки").clicked() {
-                for s in &mut self.sections {
-                    for i in &mut s.rows.items {
-                        i.checked = false;
-                    }
-                    for r in &mut s.rows.summary {
-                        r.marked = false;
-                    }
-                }
-            }
-        });
-        if !self.error.is_empty() {
-            ui.label(&self.error);
-        }
-        ScrollArea::vertical().id_salt("center").max_height((h - 94.).max(100.)).show(ui, |ui| {
-            let largest = self.sections.iter().map(|s| s.size).max().unwrap_or(1).max(1);
-            for (i, s) in self.sections.iter().enumerate() {
-                if i == 0 {
-                    ui.heading("Проверить файлы");
-                }
-                if i == 5 {
-                    ui.add_space(8.);
-                    ui.heading("Программы и данные  ·  только обзор");
-                }
-                let count = s.rows.items.len() + s.rows.summary.len();
-                ui.push_id(i, |ui| {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            let accent = ui.visuals().hyperlink_color;
-                            ui.add_sized(
-                                [100., 24.],
-                                egui::Label::new(RichText::new(format_size(s.size)).size(16.).strong().color(accent)),
-                            );
-                            if ui.add_enabled(count > 0, egui::Button::new(RichText::new(SECTIONS[i].0).strong())).clicked() {
-                                self.active = Some(i);
-                            }
-                            ui.weak(format!("Записей {count}"));
-                            if s.rows.rounds > 0 {
-                                ui.label(format!("Ответов {}", s.rows.rounds));
-                            }
-                            if i == 6 && ui.button("Приложения Windows").clicked() {
-                                if let Err(e) = crate::platform::open_url("ms-settings:appsfeatures") {
-                                    self.error = e;
-                                }
-                            }
-                        });
-                        if s.size > 0 {
-                            ui.add(
-                                egui::ProgressBar::new(s.size as f32 / largest as f32)
-                                    .desired_height(4.)
-                                    .desired_width(ui.available_width()),
-                            );
-                        }
-                        ui.small(SECTIONS[i].1);
-                    });
-                });
-            }
-            ui.add_space(8.);
-            ui.heading("Дополнительная проверка");
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Искать дубликаты от 100 МБ").clicked() {
-                    actions.push(Action::HideTool);
-                    actions.push(Action::FindDuplicates { root: self.root.clone(), min: 100 << 20 });
-                }
-                if ui.button("Корзина").clicked() {
-                    actions.push(Action::HideTool);
-                    actions.push(Action::OpenBin);
-                }
-                if ui.button("Память Windows").clicked() {
-                    if let Err(e) = crate::platform::open_url("ms-settings:storagesense") {
-                        self.error = e;
-                    }
-                }
-            });
-            ui.weak("Сравнение дубликатов читает файлы отдельно. Скрытый центр доступен через Ctrl+K.");
-        });
     }
 }
 
@@ -448,5 +510,62 @@ mod tests {
             out.textures_delta.clear();
             assert!(!out.shapes.is_empty() && actions.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod navigation_check {
+    use super::*;
+    #[test]
+    fn center_stays_tall_after_return() {
+        let ctx = egui::Context::default();
+        let mut c = Center::build(&std::env::current_dir().unwrap(), &Node::default(), &Progress::default());
+        c.sections[11].rows.summary.push(Summary {
+            path: PathBuf::from("Demo/test.bin"),
+            size: 200 << 20,
+            files: 1,
+            kind: "Файл",
+            marked: false,
+            note: None,
+        });
+        let mut actions = vec![];
+        let mut click = |label: &str| {
+            let mut pos = egui::pos2(1., 1.);
+            for frame in 0..5 {
+                let mut raw = egui::RawInput::default();
+                raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1050., 800.)));
+                if frame == 2 || frame == 3 {
+                    raw.events.push(egui::Event::PointerMoved(pos));
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: frame == 2,
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let area = ui.vertical(|ui| c.show(ui, 600., &mut actions));
+                    assert!(area.response.rect.height() >= 599.);
+                });
+                out.textures_delta.clear();
+                if frame == 1 {
+                    pos = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                            _ => None,
+                        })
+                        .expect(label);
+                }
+            }
+        };
+        click("Дубликаты и диски");
+        click("Крупные файлы от 100 МБ");
+        click("← Все категории");
+        click("Файлы");
+        click("Пересчитать");
+        click("Отмена");
+        assert!(c.active.is_none() && !c.refresh && c.group == 0 && actions.is_empty());
     }
 }
