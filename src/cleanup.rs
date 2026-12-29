@@ -49,12 +49,21 @@ fn library(dir: &Path) -> bool {
 
 fn summarize(dir: &Path, cur: &Node, list: &mut Vec<Summary>) {
     let games = library(dir);
+    let at_root = dir.parent().is_none();
+    let users = dir.file_name().is_some_and(|s| s.eq_ignore_ascii_case("Users")) && dir.parent().is_some_and(|p| p.parent().is_none());
     for n in cur.kids.iter().filter(|n| !n.rest) {
         let path = dir.join(&n.name);
         if path.parent() != Some(dir) || n.name.chars().any(|c| c.is_control()) {
             continue;
         }
-        if !games && n.is_dir && library(&path) && !n.kids.is_empty() {
+        let group =
+            at_root && matches!(n.name.to_ascii_lowercase().as_str(), "users" | "program files" | "program files (x86)" | "programdata");
+        if !games
+            && n.is_dir
+            && (library(&path) || group || users)
+            && !n.kids.is_empty()
+            && (!n.kids.iter().any(|k| k.rest) || library(&path))
+        {
             summarize(&path, n, list);
             continue;
         }
@@ -69,7 +78,51 @@ fn summarize(dir: &Path, cur: &Node, list: &mut Vec<Summary>) {
     }
 }
 
+type Ranked = std::cmp::Reverse<(u64, PathBuf, SystemTime)>;
+#[derive(Default)]
+pub struct Candidates(std::sync::Mutex<std::collections::BinaryHeap<Ranked>>);
+impl Candidates {
+    pub fn record(&self, e: &crate::fs_model::Entry) {
+        let Some(modified) = e.modified else { return };
+        if e.size == 0
+            || e.hidden
+            || e.cloud
+            || e.attrs & (1 | 2 | 4 | 1024 | 4096 | 0x40000 | 0x400000) != 0
+            || !matches!(e.ext.as_str(), "zip" | "7z" | "rar" | "iso" | "msi" | "log" | "tmp" | "mp4" | "mkv" | "mov" | "avi" | "webm")
+            || e.path.ancestors().skip(1).any(|p| {
+                library(p)
+                    || matches!(
+                        p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str(),
+                        "windows"
+                            | "program files"
+                            | "program files (x86)"
+                            | "appdata"
+                            | "programdata"
+                            | "$recycle.bin"
+                            | "recovery"
+                            | "system volume information"
+                            | ".git"
+                    )
+            })
+            || e.path
+                .to_string_lossy()
+                .chars()
+                .any(|c| c.is_control() || matches!(c,'\u{fffd}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        {
+            return;
+        }
+        let mut heap = self.0.lock().unwrap();
+        heap.push(std::cmp::Reverse((e.size, e.path.clone(), modified)));
+        if heap.len() > 4096 {
+            heap.pop();
+        }
+    }
+}
+
 pub struct Review {
+    deep: bool,
+    query: String,
+    games_hidden: bool,
     summary: Vec<Summary>,
     names: bool,
     pub dir: PathBuf,
@@ -158,6 +211,9 @@ impl Review {
         }
         items.sort_by_key(|i| std::cmp::Reverse(i.size));
         Self {
+            deep: false,
+            query: String::new(),
+            games_hidden: false,
             summary,
             names: false,
             dir: dir.to_owned(),
@@ -169,6 +225,24 @@ impl Review {
             confirm: false,
         }
     }
+    pub fn nested(dir: &Path, index: &Candidates) -> Self {
+        let mut review = Self::new(dir, &Node::default());
+        review.deep = true;
+        let mut entries: Vec<_> =
+            index.0.lock().unwrap().iter().filter(|std::cmp::Reverse((_, path, _))| path.starts_with(dir)).cloned().collect();
+        entries.sort();
+        for std::cmp::Reverse((size, path, modified)) in entries {
+            if review.items.len() == 60 {
+                break;
+            }
+            if !path.parent().is_some_and(eligible_dir) || snapshot(&path) != Some((size, modified)) {
+                continue;
+            }
+            let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            review.items.push(Item { path, size, modified, ext, checked: false, note: None });
+        }
+        review
+    }
     pub fn pause(&mut self) {
         self.confirm = false;
         self.message = "Сохранённый список. Для обновления завершите разбор и откройте карту заново.".into();
@@ -178,6 +252,10 @@ impl Review {
         self.items.is_empty() && self.summary.is_empty()
     }
 
+    fn shown(&self, r: &Summary) -> bool {
+        !(self.games_hidden && r.kind == "Возможная игра")
+            && (self.query.is_empty() || r.path.to_string_lossy().to_lowercase().contains(&self.query.to_lowercase()))
+    }
     fn prompt(&self) -> String {
         if !self.summary.is_empty() {
             let marked = self.summary.iter().any(|r| r.marked);
@@ -185,7 +263,7 @@ impl Review {
                 .summary
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| !marked || r.marked)
+                .filter(|(_, r)| r.marked || (!marked && self.shown(r)))
                 .take(60)
                 .map(|(i, r)| {
                     let mut row = serde_json::json!({"id":i+1,"kind":r.kind,"bytes":r.size,"files":r.files});
@@ -278,13 +356,21 @@ impl Review {
         }
         let overview = !self.summary.is_empty();
         if self.empty() {
-            ui.label("Папка пуста или недоступна. Вернитесь к карте и выберите другую папку.");
+            ui.label(if self.deep {
+                "В индексе нет доступных кандидатов здесь. Завершите карту для повторного сканирования."
+            } else {
+                "Папка пуста или недоступна. Вернитесь к карте и выберите другую папку."
+            });
             return Outcome::Stay;
         }
         if !self.confirm {
             if overview {
                 ui.label("Размеры с подпапками. Галочки выбирают строки для чата. Программы и игры удаляйте через лаунчер или настройки Windows.");
                 ui.checkbox(&mut self.names, "Добавить имена в запрос (могут содержать личные данные)");
+            } else if self.deep {
+                ui.label(
+                    "До 60 крупных файлов из подпапок · проверьте пути. Архивы, установщики и видео могут быть единственными копиями.",
+                );
             } else {
                 ui.label("Только файлы этой папки. В запросе номера, расширения и размеры. Оценки модели могут быть ошибочны.");
             }
@@ -301,14 +387,29 @@ impl Review {
         } else {
             ui.label("Проверьте резервные копии. Если Windows предложит удалить файлы навсегда, нажмите «Нет». Место освободится после очистки корзины.");
         }
-        ui.label(&self.message);
+        if !self.message.is_empty() {
+            ui.label(&self.message);
+        }
+        if !self.confirm {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(200.).hint_text("Фильтр по имени или пути"));
+                if overview {
+                    ui.checkbox(&mut self.games_hidden, "Скрыть игры");
+                }
+                if ui.button("Сбросить фильтр").clicked() {
+                    self.query.clear();
+                    self.games_hidden = false;
+                }
+            });
+        }
+        let query = self.query.to_lowercase();
         if overview {
             let count = self.summary.iter().filter(|r| r.marked).count();
             let size = self.summary.iter().filter(|r| r.marked).map(|r| r.size).sum();
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("Для анализа: {count} · {}", format_size(size)));
                 if count == 0 {
-                    ui.label("Без выбора — до 60 крупнейших.");
+                    ui.label("Без отметок — до 60 видимых строк.");
                 }
                 if ui.button("Снять отметки").clicked() {
                     for r in &mut self.summary {
@@ -316,17 +417,46 @@ impl Review {
                     }
                 }
             });
-            egui::ScrollArea::vertical().id_salt(("overview", &self.session)).max_height((h - 180.).max(80.)).show(ui, |ui| {
+            let peak = self.summary.first().map_or(1, |r| r.size.max(1));
+            egui::ScrollArea::vertical().id_salt(("overview", &self.session)).max_height((h - 208.).max(70.)).show(ui, |ui| {
                 for (idx, r) in self.summary.iter_mut().enumerate() {
-                    ui.add_enabled_ui(count < 60 || r.marked, |ui| {
-                        ui.checkbox(&mut r.marked, format!("#{} · {} · {} · {} файлов", idx + 1, r.kind, format_size(r.size), r.files));
-                    });
-                    ui.label(r.path.display().to_string());
-                    if let Some(n) = &r.note {
-                        ui.label(&n.purpose);
-                        ui.label(&n.effect);
+                    if !r.marked
+                        && ((self.games_hidden && r.kind == "Возможная игра")
+                            || (!query.is_empty() && !r.path.to_string_lossy().to_lowercase().contains(&query)))
+                    {
+                        continue;
                     }
-                    ui.separator();
+                    ui.push_id(idx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(count < 60 || r.marked, egui::Checkbox::without_text(&mut r.marked));
+                            ui.add_sized(
+                                [92., 22.],
+                                egui::Label::new(egui::RichText::new(format_size(r.size)).strong().color(ui.visuals().hyperlink_color)),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(r.path.file_name().unwrap_or_default().to_string_lossy()).strong().size(16.),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(r.path.display().to_string());
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::ProgressBar::new(r.size as f32 / peak as f32).desired_width(112.).desired_height(5.));
+                            ui.weak(format!("#{}   {}   ·   Файлов {} ", idx + 1, r.kind, r.files));
+                            if let Some(parent) = r.path.parent() {
+                                ui.add(egui::Label::new(egui::RichText::new(parent.display().to_string()).small()).truncate());
+                            }
+                        });
+                        if let Some(n) = &r.note {
+                            ui.collapsing("Пояснение и риски", |ui| {
+                                ui.label(&n.purpose);
+                                ui.strong("Что проверить");
+                                ui.label(&n.effect);
+                            });
+                        }
+                        ui.separator();
+                    });
                 }
             });
             return Outcome::Stay;
@@ -335,7 +465,7 @@ impl Review {
             ui,
             |ui| {
                 for (k, i) in self.items.iter_mut().enumerate() {
-                    if self.confirm && !i.checked {
+                    if !i.checked && (self.confirm || (!query.is_empty() && !i.path.to_string_lossy().to_lowercase().contains(&query))) {
                         continue;
                     }
                     let title =
@@ -343,14 +473,16 @@ impl Review {
                     if self.confirm {
                         ui.strong(title);
                     } else {
-                        ui.checkbox(&mut i.checked, title);
+                        ui.checkbox(&mut i.checked, egui::RichText::new(title).strong().size(15.));
                     }
                     ui.label(i.path.display().to_string());
                     if let Some(note) = &i.note {
-                        ui.label(format!("Оценка модели · {}", note.purpose));
-                        ui.label(format!("После удаления · {}", note.effect));
-                    } else {
-                        ui.label("Без оценки. Проверьте содержимое и наличие резервной копии.");
+                        ui.push_id(k, |ui| {
+                            ui.collapsing("Пояснение и риски", |ui| {
+                                ui.label(&note.purpose);
+                                ui.label(&note.effect);
+                            });
+                        });
                     }
                     ui.separator();
                 }
@@ -540,6 +672,44 @@ mod tests {
         assert!(library(&base.join("SteamApps/common")));
         #[cfg(windows)]
         assert_eq!(Review::new(Path::new("C:\\"), &tree).summary.len(), 3);
+    }
+
+    #[test]
+    fn nested_candidates_are_separate_from_overview() {
+        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = temp.path();
+        for file in [
+            "Users/Q/Downloads/sub/archive.zip",
+            "Users/Q/Videos/video.mp4",
+            "Users/Q/AppData/log.tmp",
+            "Program Files/App/setup.msi",
+            "Games/One/cache.zip",
+            "Windows/old.log",
+        ] {
+            let path = base.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"sample").unwrap();
+        }
+        let pr = crate::space::Progress::default();
+        let tree = crate::space::scan(base, &pr, &Default::default()).unwrap();
+        let mut review = Review::nested(base, &pr.candidates);
+        assert_eq!(review.items.len(), 2);
+        assert!(review.selected().is_none());
+        assert_eq!(Review::nested(&base.join("Users/Q/Downloads"), &pr.candidates).items.len(), 1);
+        for i in &mut review.items {
+            i.checked = true;
+        }
+        assert_eq!(review.selected().unwrap().len(), 2);
+        fs::write(base.join("Users/Q/Videos/video.mp4"), b"changed").unwrap();
+        assert!(review.selected().is_none());
+        assert_eq!(Review::nested(base, &pr.candidates).items.len(), 1);
+        #[cfg(windows)]
+        {
+            let mut r = Review::new(Path::new("C:\\"), &tree);
+            assert!(r.summary.iter().any(|n| n.path.ends_with("Downloads")));
+            r.games_hidden = true;
+            assert!(!r.prompt().contains("Возможная игра"));
+        }
     }
 
     #[test]

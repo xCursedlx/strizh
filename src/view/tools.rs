@@ -168,6 +168,13 @@ impl App {
             } else if ui.button("Разбор для GPT / Claude").clicked() {
                 t.cleanup = Some(crate::cleanup::Review::new(&dir, cur));
             }
+            if ui
+                .button("Крупные файлы с подпапками")
+                .on_hover_text("Новый разбор из индекса карты. Заменит текущий сеанс. До 60 файлов из 4096 крупнейших кандидатов.")
+                .clicked()
+            {
+                t.cleanup = Some(crate::cleanup::Review::nested(&dir, &pr.candidates));
+            }
         });
         ui.add_space(8.0);
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), h - 30.0), Sense::hover());

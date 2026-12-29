@@ -352,6 +352,17 @@ pub fn spawn_search(
         .name("strizh-search".into())
         .spawn(move || {
             let q = query.to_lowercase();
+            if let Some((archive, inner)) = crate::archive::split_virtual(&root) {
+                let mut entries = crate::archive::list_matching(&archive, &inner, &root, Some((&q, want, &cancel))).unwrap_or_default();
+                let truncated = entries.len() > MAX_RESULTS;
+                entries.truncate(MAX_RESULTS);
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(Msg::SearchBatch { tab, generation, entries, scanned_dirs: 1 });
+                    let _ = tx.send(Msg::SearchDone { tab, generation, truncated });
+                    wake();
+                }
+                return;
+            }
             // Пустой путь — ищем на всех дисках.
             let roots = if root.as_os_str().is_empty() {
                 use crate::platform::DriveKind;

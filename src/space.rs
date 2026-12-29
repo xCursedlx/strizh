@@ -20,6 +20,7 @@ pub struct Node {
 
 #[derive(Default)]
 pub struct Progress {
+    pub candidates: crate::cleanup::Candidates,
     pub bytes: AtomicU64,
     pub files: AtomicUsize,
 }
@@ -71,6 +72,7 @@ pub fn scan(root: &Path, pr: &Progress, cancel: &AtomicBool) -> Option<Node> {
                         if e.is_dir {
                             sub.push((e.name, e.path));
                         } else {
+                            pr.candidates.record(&e);
                             pr.bytes.fetch_add(e.size, Ordering::Relaxed);
                             files.push((e.name, e.size));
                         }

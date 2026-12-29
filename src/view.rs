@@ -1448,13 +1448,7 @@ impl App {
         }
         let t = self.tab();
         let mut rect = rect;
-        if pal.interface == Interface::Pro
-            && rect.width() >= 182.
-            && !t.is_home()
-            && !t.is_bin()
-            && !t.in_archive
-            && !t.path.as_os_str().is_empty()
-        {
+        if pal.interface == Interface::Pro && rect.width() >= 182. && !t.is_home() && !t.is_bin() && !t.path.as_os_str().is_empty() {
             let copy = Rect::from_center_size(rect.right_center() - vec2(17., 0.), vec2(28., 28.));
             let resp =
                 ui.interact(copy, ui.make_persistent_id("copy-folder-path"), Sense::click()).say(Wt::Button, "Копировать путь папки");
@@ -1595,8 +1589,7 @@ impl App {
         let title = self.tab_title(self.tab());
         let has_text = !self.tab().filter.is_empty() || self.tab().search.is_some();
         let enabled = !self.tab().is_home();
-        // В архиве и корзине поиска вглубь нет, но отобрать по имени можно.
-        let deep = self.tab().is_folder() || self.tab().search.is_some();
+        let deep = self.tab().in_archive || self.tab().is_folder() || self.tab().search.is_some();
         let t = self.tab();
         let can_run = (deep || !enabled) && (!t.filter.trim().is_empty() || t.want.narrows());
         let search = t.search.as_ref();
@@ -1604,6 +1597,8 @@ impl App {
         let running = search.is_some_and(|s| !s.done);
         let scope = if !enabled || t.path.as_os_str().is_empty() {
             "Искать на всех дисках"
+        } else if t.in_archive {
+            "Поиск по именам внутри архива"
         } else if t.want.inside {
             "Искать в подпапках и содержимом файлов"
         } else {
@@ -2212,7 +2207,7 @@ impl App {
                 let targets = [cur.clone()];
                 submenu(ui, &pal, Some(glyph::MORE), "Другие программы", true, |ui| self.shell_menu(ui, &targets, actions));
             }
-            if menu_item(ui, &pal, Some(glyph::LINK), "Копировать путь", "", in_folder) {
+            if menu_item(ui, &pal, Some(glyph::LINK), "Копировать путь", "Ctrl+Shift+C", in_folder || t.in_archive) {
                 actions.push(Action::CopyPath(vec![cur.clone()]));
             }
             if menu_item(ui, &pal, Some(glyph::INFO), "Свойства", "Alt+Enter", in_folder) {

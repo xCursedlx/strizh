@@ -3909,6 +3909,31 @@ impl App {
                     self.tool = Some(t);
                     return;
                 }
+                // Reuse a completed ancestor scan without cloning the tree.
+                if let Some((i, parts)) = self
+                    .parked_maps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        let ToolKind::Map { node: Some(node), .. } = &t.kind else { return None };
+                        let parts =
+                            root.strip_prefix(&t.root).ok()?.iter().map(|s| s.to_str().map(String::from)).collect::<Option<Vec<_>>>()?;
+                        node.at(&parts).filter(|n| n.is_dir).map(|_| (i, parts))
+                    })
+                    .min_by_key(|(_, p)| p.len())
+                {
+                    let mut t = self.parked_maps.remove(i);
+                    if let ToolKind::Map { trail, .. } = &mut t.kind {
+                        *trail = parts;
+                    }
+                    if let Some(r) = &mut t.cleanup {
+                        r.visible = r.dir == root;
+                    }
+                    t.opened = Instant::now();
+                    self.tool = Some(t);
+                    self.toast("Открыто из сохранённой карты. Для пересчёта завершите разбор и откройте карту снова", false);
+                    return;
+                }
                 if self.parked_maps.len() >= 3 {
                     self.toast("Скрыты три карты. Через Ctrl+K продолжите последний разбор и завершите его", true);
                     return;
@@ -4519,7 +4544,7 @@ impl App {
             Action::StartSearch => {
                 let t = &mut self.tabs[self.active];
                 let q = t.filter.trim().to_string();
-                if (q.is_empty() && !t.want.narrows()) || !(t.is_folder() || t.is_home()) && t.search.is_none() {
+                if (q.is_empty() && !t.want.narrows()) || !(t.is_folder() || t.is_home() || t.in_archive) && t.search.is_none() {
                     return;
                 }
                 Self::cancel_search(t);

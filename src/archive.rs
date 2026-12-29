@@ -549,11 +549,25 @@ pub fn split_virtual(path: &Path) -> Option<(PathBuf, String)> {
 
 /// Содержимое папки `inner` внутри архива — как обычный список файлов.
 pub fn list(archive: &Path, inner: &str, base: &Path) -> Result<Vec<crate::fs_model::Entry>, String> {
+    list_matching(archive, inner, base, None)
+}
+pub fn list_matching(
+    archive: &Path,
+    inner: &str,
+    base: &Path,
+    search: Option<(&str, crate::fs_model::Want, &AtomicBool)>,
+) -> Result<Vec<crate::fs_model::Entry>, String> {
     use crate::fs_model::{Entry, FileKind};
+    let now = chrono::Local::now();
     let items = unpack::items(archive)?;
     let prefix = if inner.is_empty() { String::new() } else { format!("{inner}/") };
     let mut map: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
     for file in items.iter() {
+        if let Some((_, _, cancel)) = search
+            && (cancel.load(Ordering::Relaxed) || map.len() > crate::search::MAX_RESULTS)
+        {
+            break;
+        }
         let name = &file.name;
         if name.is_empty() || safe_rel(name).is_none() {
             continue;
@@ -562,14 +576,23 @@ pub fn list(archive: &Path, inner: &str, base: &Path) -> Result<Vec<crate::fs_mo
         if rest.is_empty() {
             continue;
         }
-        let (first, deeper) = match rest.split_once('/') {
-            Some((a, _)) => (a.to_string(), true),
-            None => (rest.to_string(), false),
+        let (first, deeper) = if let Some((q, _, _)) = search {
+            let leaf = rest.rsplit('/').next().unwrap_or_default();
+            if !crate::fs_model::matches_query(&leaf.to_lowercase(), q) {
+                continue;
+            }
+            (leaf.to_owned(), false)
+        } else {
+            match rest.split_once('/') {
+                Some((a, _)) => (a.to_string(), true),
+                None => (rest.to_string(), false),
+            }
         };
         let is_dir = deeper || file.dir;
         let size = if is_dir { 0 } else { file.size };
         let modified = file.time;
-        let e = map.entry(first.clone()).or_insert_with(|| {
+        let key = if search.is_some() { rest.to_owned() } else { first.clone() };
+        let e = map.entry(key.clone()).or_insert_with(|| {
             let ext = if is_dir {
                 String::new()
             } else {
@@ -577,7 +600,7 @@ pub fn list(archive: &Path, inner: &str, base: &Path) -> Result<Vec<crate::fs_mo
             };
             Entry {
                 name_lc: first.to_lowercase(),
-                path: base.join(&first),
+                path: base.join(&key),
                 is_dir,
                 size,
                 modified,
@@ -600,6 +623,9 @@ pub fn list(archive: &Path, inner: &str, base: &Path) -> Result<Vec<crate::fs_mo
         }
         if e.modified.is_none() {
             e.modified = modified;
+        }
+        if search.is_some_and(|(_, want, _)| !want.fits(e, now)) {
+            map.remove(&key);
         }
     }
     Ok(map.into_values().collect())
@@ -825,6 +851,14 @@ mod tests {
         let zip_path =
             compress(std::slice::from_ref(&src), t.path(), &default_archive_name(std::slice::from_ref(&src)), Level::Normal, &p, &cancel)
                 .unwrap();
+        let hits = list_matching(&zip_path, "", &zip_path, Some(("data", Default::default(), &cancel))).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, zip_path.join("Проект/вложенная/data.bin"));
+        assert!(
+            list_matching(&zip_path, "Проект/вложенная", &zip_path.join("Проект/вложенная"), Some(("отчёт", Default::default(), &cancel)))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(zip_path.file_name().unwrap(), "Проект.zip");
         assert_eq!(p.lock().unwrap().done_files, 2);
 
