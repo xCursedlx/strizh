@@ -43,15 +43,34 @@ impl App {
         };
         let h = (ctx.content_rect().height() - 250.0).clamp(260.0, 640.0);
         let mut done = false;
+        let mut hide = false;
         let (closed, outside) = window(ctx, &pal, "tool", t.opened, 1000.0, title, |ui| match &t.kind {
-            ToolKind::Map { .. } => done = self.space_map(ui, &mut t, h, actions),
+            ToolKind::Map { .. } => {
+                ui.horizontal_wrapped(|ui| {
+                    hide = ui.button("Скрыть").on_hover_text("Продолжить через Ctrl+K до выхода из Стрижа").clicked();
+                    done = ui.button("Завершить разбор").on_hover_text("Остановить сканирование и забыть эту карту и сеанс").clicked();
+                    let dir = t.cleanup.as_ref().filter(|r| r.visible).map_or(&t.root, |r| &r.dir);
+                    ui.label(RichText::new(short_mid(&dir.display().to_string(), 40)).small()).on_hover_text(dir.display().to_string());
+                });
+                let reviewing = t.cleanup.as_ref().is_some_and(|r| r.visible);
+                if self.space_map(ui, &mut t, h - 32.0, actions) {
+                    // Navigating from the map should keep the scan. Sending a selection ends it.
+                    if reviewing {
+                        done = true;
+                    } else {
+                        hide = true;
+                    }
+                }
+            }
             ToolKind::Dupes { .. } => done = self.dupes_list(ui, &mut t, h, actions),
         });
         // Пока открыт вопрос об удалении, Esc и щелчок мимо относятся к нему.
         let busy = self.confirm_delete.is_some() || self.dialog.is_some();
         self.tool = Some(t);
-        if done || ((closed || outside) && !busy) {
+        if done {
             actions.push(Action::CloseTool);
+        } else if (closed || outside || hide) && !busy {
+            actions.push(Action::HideTool);
         }
     }
 
@@ -76,9 +95,12 @@ impl App {
 
     fn space_map(&self, ui: &mut Ui, t: &mut Tool, h: f32, actions: &mut Vec<Action>) -> bool {
         let pal = self.pal;
-        if let Some(review) = &mut t.cleanup {
+        if let Some(review) = t.cleanup.as_mut().filter(|r| r.visible) {
             match review.show(ui, h) {
-                crate::cleanup::Outcome::Back => t.cleanup = None,
+                crate::cleanup::Outcome::Back => {
+                    review.pause();
+                    review.visible = false;
+                }
                 crate::cleanup::Outcome::Trash(paths) => {
                     actions.push(Action::Delete { paths, permanent: false });
                     return true;
@@ -122,7 +144,16 @@ impl App {
         let files = plural(cur.files, "файл", "файла", "файлов");
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{} · {files}", format_size(cur.size))).size(13.0).color(pal.text_dim));
-            if ui.button("Разбор для GPT / Claude").clicked() {
+            if let Some(review) = &mut t.cleanup {
+                if ui.button("Продолжить разбор").on_hover_text(review.dir.display().to_string()).clicked() {
+                    review.visible = true;
+                }
+                if review.dir != dir
+                    && ui.button("Заменить разбор").on_hover_text("Сбросить прошлый сеанс и разобрать текущую папку").clicked()
+                {
+                    t.cleanup = Some(crate::cleanup::Review::new(&dir, cur));
+                }
+            } else if ui.button("Разбор для GPT / Claude").clicked() {
                 t.cleanup = Some(crate::cleanup::Review::new(&dir, cur));
             }
         });

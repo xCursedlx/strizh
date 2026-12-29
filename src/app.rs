@@ -806,6 +806,8 @@ pub enum Action {
         root: PathBuf,
         min: u64,
     },
+    HideTool,
+    ResumeMap,
     CloseTool,
     ToShelf(Vec<PathBuf>),
     OffShelf(Vec<PathBuf>),
@@ -1258,6 +1260,7 @@ pub struct App {
     /// Отменённое, что можно повторить: действие, последнее на тот момент действие, как повторить.
     redo: Vec<(u64, u64, UndoOp)>,
     pub tool: Option<Tool>,
+    parked_maps: Vec<Tool>,
     pub tool_serial: u64,
     pub shelf_open: bool,
     shelf_drop: bool,
@@ -1447,6 +1450,7 @@ impl App {
             cascade: fresh,
             redo: Vec::new(),
             tool: None,
+            parked_maps: Vec::new(),
             tool_serial: 0,
             shelf_open: true,
             shelf_drop: false,
@@ -2024,7 +2028,7 @@ impl App {
         self.cmdk = None;
         self.quicklook = None;
         self.addr_edit = None;
-        self.apply(Action::CloseTool, &self.egui.clone());
+        self.apply(Action::HideTool, &self.egui.clone());
         self.raise_in = Some(2);
         self.visited(&r.dir);
         match self.tabs.iter().position(|t| t.search.is_none() && same_path_text(&t.path, &r.dir)) {
@@ -2275,7 +2279,9 @@ impl App {
                     self.refresh_all();
                 }
                 Msg::Mapped { serial, node: got } => {
-                    if let Some(Tool { kind: ToolKind::Map { node, .. }, .. }) = self.tool.as_mut().filter(|t| t.serial == serial) {
+                    if let Some(Tool { kind: ToolKind::Map { node, .. }, .. }) =
+                        self.tool.iter_mut().chain(self.parked_maps.iter_mut()).find(|t| t.serial == serial)
+                    {
                         *node = got;
                     }
                 }
@@ -2493,23 +2499,24 @@ impl App {
     fn forget_gone(&mut self, gone: &[PathBuf]) {
         let gone: HashSet<&PathBuf> = gone.iter().collect();
         self.settings.shelf.retain(|p| !gone.contains(p));
-        let Some(t) = &mut self.tool else { return };
-        match &mut t.kind {
-            ToolKind::Map { node: Some(n), .. } => {
-                for p in &gone {
-                    let Ok(rel) = p.strip_prefix(&t.root) else { continue };
-                    let mut parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-                    if let Some(name) = parts.pop() {
-                        n.remove(&parts, &name);
+        for t in self.tool.iter_mut().chain(self.parked_maps.iter_mut()) {
+            match &mut t.kind {
+                ToolKind::Map { node: Some(n), .. } => {
+                    for p in &gone {
+                        let Ok(rel) = p.strip_prefix(&t.root) else { continue };
+                        let mut parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                        if let Some(name) = parts.pop() {
+                            n.remove(&parts, &name);
+                        }
                     }
                 }
+                ToolKind::Dupes { groups: Some(g), marked, .. } => {
+                    marked.retain(|p| !gone.contains(p));
+                    g.iter_mut().for_each(|g| g.files.retain(|f| !gone.contains(&f.path)));
+                    g.retain(|g| g.files.len() > 1);
+                }
+                _ => {}
             }
-            ToolKind::Dupes { groups: Some(g), marked, .. } => {
-                marked.retain(|p| !gone.contains(p));
-                g.iter_mut().for_each(|g| g.files.retain(|f| !gone.contains(&f.path)));
-                g.retain(|g| g.files.len() > 1);
-            }
-            _ => {}
         }
     }
 
@@ -3888,7 +3895,24 @@ impl App {
                     self.confirm_delete = Some(Confirm { paths: Vec::new(), no_bin: false, in_bin: Some(true) });
                 }
             }
+            Action::ResumeMap => {
+                if let Some(t) = self.parked_maps.last() {
+                    self.apply(Action::SpaceMap(t.root.clone()), ctx);
+                } else {
+                    self.toast("Нет скрытых карт. Откройте «Что занимает место»", false);
+                }
+            }
             Action::SpaceMap(root) => {
+                if let Some(i) = self.parked_maps.iter().position(|t| t.root == root) {
+                    let mut t = self.parked_maps.remove(i);
+                    t.opened = Instant::now();
+                    self.tool = Some(t);
+                    return;
+                }
+                if self.parked_maps.len() >= 3 {
+                    self.toast("Скрыты три карты. Через Ctrl+K продолжите последний разбор и завершите его", true);
+                    return;
+                }
                 let pr = Arc::new(crate::space::Progress::default());
                 let t = self.open_tool(root.clone(), ToolKind::Map { pr: pr.clone(), node: None, trail: Vec::new() });
                 let (tx, wake) = (self.tx.clone(), self.wake.clone());
@@ -3912,6 +3936,19 @@ impl App {
                     let _ = tx.send(Msg::Duplicates { serial: t.0, groups });
                     wake();
                 });
+            }
+            Action::HideTool => {
+                if let Some(mut t) = self.tool.take() {
+                    if matches!(t.kind, ToolKind::Map { .. }) {
+                        if let Some(review) = &mut t.cleanup {
+                            review.pause();
+                        }
+                        self.parked_maps.push(t);
+                        self.toast("Карта скрыта до выхода из Стрижа. Ctrl+K → Продолжить последний разбор", false);
+                    } else {
+                        t.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
             }
             Action::CloseTool => {
                 if let Some(t) = self.tool.take() {
@@ -4976,6 +5013,7 @@ impl App {
             Cmd::NewWindow => Action::NewWindow,
             Cmd::Panes => Action::ToggleSplit,
             Cmd::Bin => Action::OpenBin,
+            Cmd::ResumeMap => Action::ResumeMap,
             Cmd::SpaceMap => Action::SpaceMap(cur),
             Cmd::Duplicates => Action::FindDuplicates { root: cur, min: 100 << 10 },
             Cmd::Shelf => Action::ToShelf(self.tab().selected_paths()),

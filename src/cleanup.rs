@@ -33,6 +33,8 @@ struct Reply {
     items: Vec<Note>,
 }
 pub struct Review {
+    pub dir: PathBuf,
+    pub visible: bool,
     session: String,
     items: Vec<Item>,
     input: String,
@@ -112,6 +114,8 @@ impl Review {
         }
         items.sort_by_key(|i| std::cmp::Reverse(i.size));
         Self {
+            dir: dir.to_owned(),
+            visible: true,
             items,
             session: format!("{:x}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()),
             input: String::new(),
@@ -119,6 +123,11 @@ impl Review {
             confirm: false,
         }
     }
+    pub fn pause(&mut self) {
+        self.confirm = false;
+        self.message = "Сохранённый список. Для обновления завершите разбор и откройте карту заново.".into();
+    }
+
     fn prompt(&self) -> String {
         let list = self.items.iter().enumerate().map(|(i, f)| serde_json::json!({"id":i+1,"ext":f.ext,"bytes":f.size})).collect::<Vec<_>>();
         format!(
@@ -306,6 +315,71 @@ mod tests {
         fs::write(&r.items[0].path, b"changed").unwrap();
         assert!(r.selected().is_none());
     }
+    #[cfg(debug_assertions)]
+    #[test]
+    fn hidden_map_keeps_scan_and_review() {
+        use crate::app::{Action, App, ToolKind};
+        let profile = tempfile::tempdir().unwrap();
+        if std::env::var_os("STRIZH_MAP_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cleanup::tests::hidden_map_keeps_scan_and_review", "--nocapture"])
+                .env("STRIZH_TEST_PROFILE", profile.path())
+                .env("STRIZH_MAP_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let (d, mut review) = sample();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some(d.path().to_owned()), true);
+        let map = || Action::SpaceMap(d.path().to_owned());
+        app.apply(map(), &ctx);
+        let serial = app.tool.as_ref().unwrap().serial;
+        app.apply(Action::HideTool, &ctx);
+        assert!(app.tool.is_none());
+        for _ in 0..200 {
+            app.process_messages();
+            app.apply(Action::ResumeMap, &ctx);
+            let ready = matches!(app.tool.as_ref().unwrap().kind, ToolKind::Map { node: Some(_), .. });
+            app.apply(Action::HideTool, &ctx);
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.apply(Action::ResumeMap, &ctx);
+        let t = app.tool.as_mut().unwrap();
+        assert_eq!(t.serial, serial);
+        assert!(matches!(t.kind, ToolKind::Map { node: Some(_), .. }));
+        let original = review.prompt();
+        review.input = serde_json::json!({"session":review.session,"items":[note(1)]}).to_string();
+        let reply = review.input.clone();
+        review.import().unwrap();
+        review.input = reply;
+        review.items[0].checked = true;
+        review.confirm = true;
+        t.cleanup = Some(review);
+        app.apply(Action::HideTool, &ctx);
+        app.apply(Action::SpaceMap(profile.path().to_owned()), &ctx);
+        assert!(app.tool.as_ref().unwrap().cleanup.is_none());
+        app.apply(Action::HideTool, &ctx);
+        app.apply(map(), &ctx);
+        let r = app.tool.as_mut().unwrap().cleanup.as_mut().unwrap();
+        assert_eq!(r.prompt(), original);
+        assert!(!r.confirm && r.items[0].checked && r.items[0].note.is_some());
+        r.import().unwrap();
+        r.items[0].checked = true;
+        fs::write(&r.items[0].path, b"changed").unwrap();
+        assert!(r.selected().is_none());
+        app.apply(Action::CloseTool, &ctx);
+        app.apply(map(), &ctx);
+        assert_ne!(app.tool.as_ref().unwrap().serial, serial);
+        assert!(app.tool.as_ref().unwrap().cleanup.is_none());
+        app.apply(Action::CloseTool, &ctx);
+    }
+
     #[test]
     fn review_renders() {
         let (_d, mut r) = sample();
