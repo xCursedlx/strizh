@@ -95,6 +95,9 @@ fn split(groups: Vec<(u64, Files)>, whole: bool, pr: &Progress, cancel: &AtomicB
 /// Ищет одинаковые файлы в `root` и вложенных папках. Файлы меньше `min` и папки `skip` не смотрим.
 pub fn find(root: &Path, min: u64, hidden: bool, skip: &[PathBuf], pr: &Progress, cancel: &AtomicBool) -> Vec<Group> {
     let mut by_size: HashMap<u64, Files> = HashMap::new();
+    if crate::cleanup::insights::synced(root) {
+        return Vec::new();
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -109,7 +112,7 @@ pub fn find(root: &Path, min: u64, hidden: bool, skip: &[PathBuf], pr: &Progress
             if e.is_dir {
                 // Корзина и служебные папки Windows — не место для уборки.
                 let service = matches!(e.name_lc.as_str(), "$recycle.bin" | "system volume information");
-                if !service && !skip.contains(&e.path) {
+                if !service && !crate::cleanup::insights::synced(&e.path) && !skip.contains(&e.path) {
                     stack.push(e.path);
                 }
             } else {

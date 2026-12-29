@@ -11,6 +11,7 @@ use eframe::egui::{Rect, pos2, vec2};
 pub struct Node {
     pub name: String,
     pub size: u64,
+    pub disk: Option<u64>,
     pub files: usize,
     pub is_dir: bool,
     /// Крупные — по отдельности, остальное собрано в «мелкие файлы».
@@ -33,7 +34,7 @@ const NAMED: usize = 60;
 struct Raw {
     name: String,
     parent: usize,
-    files: Vec<(String, u64)>,
+    files: Vec<(String, u64, Option<u64>)>,
 }
 
 /// Обходит папку в несколько потоков. None — отменено.
@@ -79,7 +80,8 @@ pub fn scan(root: &Path, pr: &Progress, cancel: &AtomicBool) -> Option<Node> {
                         } else {
                             pr.candidates.record(&e);
                             pr.bytes.fetch_add(e.size, Ordering::Relaxed);
-                            files.push((e.name, e.size));
+                            let disk = crate::cleanup::insights::disk_bytes(&e);
+                            files.push((e.name, e.size, disk));
                         }
                     }
                     pr.files.fetch_add(files.len(), Ordering::Relaxed);
@@ -111,11 +113,19 @@ pub fn scan(root: &Path, pr: &Progress, cancel: &AtomicBool) -> Option<Node> {
         let mut files = r.files;
         files.sort_by_key(|f| std::cmp::Reverse(f.1));
         let tail = files.split_off(files.len().min(NAMED));
-        node.kids.extend(files.into_iter().map(|(name, size)| Node { name, size, files: 1, ..Default::default() }));
+        node.kids.extend(files.into_iter().map(|(name, size, disk)| Node { name, size, disk, files: 1, ..Default::default() }));
         if !tail.is_empty() {
             let size = tail.iter().map(|f| f.1).sum();
-            node.kids.push(Node { name: "Мелкие файлы".into(), size, files: tail.len(), rest: true, ..Default::default() });
+            node.kids.push(Node {
+                name: "Мелкие файлы".into(),
+                size,
+                disk: tail.iter().map(|f| f.2).sum(),
+                files: tail.len(),
+                rest: true,
+                ..Default::default()
+            });
         }
+        node.disk = node.kids.iter().map(|k| k.disk).sum();
         node.size = node.kids.iter().map(|k| k.size).sum();
         node.files = node.kids.iter().map(|k| k.files).sum();
         node.kids.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
@@ -143,6 +153,7 @@ impl Node {
             }
             [first, rest @ ..] => self.kids.iter_mut().find(|k| k.is_dir && k.name == *first)?.remove(rest, name)?,
         };
+        self.disk = self.kids.iter().map(|k| k.disk).sum();
         self.size -= gone.0;
         self.files -= gone.1;
         Some(gone)

@@ -593,7 +593,7 @@ mod imp {
     }
 
     /// Путь для WinAPI без предела в 260 знаков.
-    fn long_path(p: &Path) -> Vec<u16> {
+    pub(crate) fn long_path(p: &Path) -> Vec<u16> {
         let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
         let s = abs.as_os_str();
         let text = s.to_string_lossy();

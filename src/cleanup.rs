@@ -7,6 +7,7 @@ use std::{
 };
 
 pub mod center;
+pub mod insights;
 
 pub enum Outcome {
     Back,
@@ -91,6 +92,7 @@ impl Candidates {
             || e.cloud
             || e.attrs & (1 | 2 | 4 | 1024 | 4096 | 0x40000 | 0x400000) != 0
             || !matches!(e.ext.as_str(), "zip" | "7z" | "rar" | "iso" | "msi" | "log" | "tmp" | "mp4" | "mkv" | "mov" | "avi" | "webm")
+            || insights::synced(&e.path)
             || e.path.ancestors().skip(1).any(|p| {
                 library(p)
                     || matches!(
@@ -142,6 +144,9 @@ pub struct Review {
 }
 
 fn eligible_dir(dir: &Path) -> bool {
+    if insights::synced(dir) {
+        return false;
+    }
     if !dir.is_absolute() || dir.parent().is_none() || crate::platform::is_remote(dir) || !crate::platform::has_bin(dir) {
         return false;
     }

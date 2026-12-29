@@ -2,7 +2,7 @@ use super::*;
 use crate::{app::Action, space::Progress};
 use egui::{RichText, ScrollArea};
 
-const SECTIONS: [(&str, &str); 12] = [
+const SECTIONS: [(&str, &str); 15] = [
     ("Загрузки", "Загруженные файлы могут быть единственными копиями. Проверьте источник и резервную копию."),
     ("Архивы и образы", "Перед удалением проверьте содержимое и наличие распакованной копии."),
     ("Установщики", "Сохраните редкие версии и офлайн-установщики. Удаление MSI не удаляет программу."),
@@ -18,6 +18,15 @@ const SECTIONS: [(&str, &str); 12] = [
         "Сравнение содержимого запустите внизу. Размер показывает объём дополнительных копий в показанных группах. Сохраните хотя бы одну проверенную копию.",
     ),
     ("Крупные файлы от 100 МБ", "Среди них бывают системные файлы и рабочие данные. Размер сам по себе не повод для удаления."),
+    (
+        "Возможные копии",
+        "Есть совпадения или близкие размеры. Состав может различаться. Результаты сверки смотрите в приоритетах. Программы могут требовать обе копии.",
+    ),
+    ("Сборки и зависимости", "Перед пересборкой сохраните собственные файлы и выпуски. Может понадобиться сеть."),
+    (
+        "OneDrive",
+        "Логический размер видимой части. Локально может быть занято меньше. Удаление может синхронизироваться на другие устройства.",
+    ),
 ];
 
 struct Section {
@@ -27,6 +36,10 @@ struct Section {
 
 pub struct Center {
     sections: Vec<Section>,
+    findings: Vec<insights::Finding>,
+    jobs: std::collections::HashMap<usize, insights::Running>,
+    filter: usize,
+    limit: usize,
     active: Option<usize>,
     root: PathBuf,
     free: Option<u64>,
@@ -92,10 +105,24 @@ impl Center {
                 Section { rows, size: 0 }
             })
             .collect();
+        let findings = insights::collect(root, tree);
+        for f in &findings {
+            let i = if f.other.is_some() { 12 } else { 13 };
+            sections[i].rows.summary.push(Summary {
+                path: f.path.clone(),
+                size: f.bytes,
+                files: f.files,
+                kind: f.kind,
+                marked: false,
+                note: None,
+            });
+        }
+        let protected: std::collections::HashSet<&Path> =
+            findings.iter().flat_map(|f| std::iter::once(f.path.as_path()).chain(f.other.as_deref())).collect();
         let mut ranked: Vec<_> = pr.candidates.0.lock().unwrap().iter().cloned().collect();
         ranked.sort();
         for std::cmp::Reverse((size, path, modified)) in ranked {
-            if path.ancestors().skip(1).any(|p| matches!(folder_group(p), Some(5..=9))) {
+            if path.ancestors().any(|p| protected.contains(p)) || path.ancestors().skip(1).any(|p| matches!(folder_group(p), Some(5..=9))) {
                 continue;
             }
             let group = file_group(&path);
@@ -109,6 +136,17 @@ impl Center {
         }
         let mut stack = vec![(root.to_owned(), tree)];
         while let Some((dir, node)) = stack.pop() {
+            if insights::synced(&dir) {
+                sections[14].rows.summary.push(Summary {
+                    path: dir,
+                    size: node.size,
+                    files: node.files,
+                    kind: "OneDrive",
+                    marked: false,
+                    note: None,
+                });
+                continue;
+            }
             for child in node.kids.iter().filter(|n| !n.is_dir && !n.rest && n.size >= 100 << 20) {
                 sections[11].rows.summary.push(Summary {
                     path: dir.join(&child.name),
@@ -121,7 +159,10 @@ impl Center {
             }
             for child in node.kids.iter().filter(|n| n.is_dir && n.size > 0) {
                 let path = dir.join(&child.name);
-                if let Some(i) = folder_group(&path) {
+                if let Some(i) = folder_group(&path)
+                    && !insights::synced(&path)
+                    && !path.ancestors().skip(1).any(|p| folder_group(p) == Some(i))
+                {
                     sections[i].rows.summary.push(Summary {
                         path: path.clone(),
                         size: child.size,
@@ -147,7 +188,11 @@ impl Center {
             files: tree.files,
             skipped: pr.skipped.load(std::sync::atomic::Ordering::Relaxed),
             error: String::new(),
-            group: 0,
+            group: 4,
+            findings,
+            jobs: Default::default(),
+            filter: 0,
+            limit: 20,
             plan: false,
             refresh: false,
         }
@@ -250,9 +295,9 @@ impl Center {
         }
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
-            for (idx, name) in ["Файлы", "Игры и программы", "Кэши и профили", "Дубликаты и диски"].iter().enumerate()
+            for (idx, name) in [(4, "Приоритеты"), (0, "Файлы"), (1, "Игры и программы"), (2, "Кэши и профили"), (3, "Дубликаты и диски")]
             {
-                if ui.selectable_label(self.group == idx, RichText::new(*name).strong()).clicked() {
+                if ui.selectable_label(self.group == idx, RichText::new(name).strong()).clicked() {
                     self.group = idx;
                 }
             }
@@ -260,6 +305,10 @@ impl Center {
         ui.separator();
         let room = (h - (ui.cursor().min.y - top)).max(75.);
         ScrollArea::vertical().id_salt(("center-categories", self.group)).auto_shrink([false, false]).max_height(room).show(ui, |ui| {
+            if self.group == 4 {
+                self.priorities(ui, actions);
+                return;
+            }
             let (range, hint) = match self.group {
                 0 => (0..5, "Отметьте файлы по категориям. Перед отправкой в Корзину проверьте весь выбор."),
                 1 => (5..7, "Только обзор. Для удаления используйте лаунчер или настройки Windows."),
@@ -567,5 +616,159 @@ mod navigation_check {
         click("Пересчитать");
         click("Отмена");
         assert!(c.active.is_none() && !c.refresh && c.group == 0 && actions.is_empty());
+    }
+}
+
+impl Center {
+    fn priorities(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let busy = self.jobs.values().any(|r| r.0.result.lock().unwrap().is_none());
+        if busy {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        let confirmed: u64 = self
+            .jobs
+            .iter()
+            .filter(|(i, _)| self.findings[**i].other.is_some() && !self.findings[**i].partial)
+            .filter_map(|(_, r)| r.0.result.lock().unwrap().as_ref()?.as_ref().ok().map(|v| v.0))
+            .sum();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Сверенные копии на диске · {}", format_size(confirmed)));
+            ui.weak("Только обзор. Обе копии могут быть нужны.");
+        });
+        let count = self.findings.iter().filter(|f| f.other.is_some()).count();
+        ui.horizontal_wrapped(|ui| {
+            for (i, title) in ["Все", "Копии", "Сборки", "OneDrive"].iter().enumerate() {
+                let n = [self.findings.len(), count, self.findings.len() - count, self.sections[14].rows.summary.len()][i];
+                if ui.selectable_label(self.filter == i, format!("{title}  {n}")).clicked() {
+                    self.filter = i;
+                    self.limit = 20;
+                }
+            }
+        });
+        if self.filter == 3 {
+            ui.label(SECTIONS[14].1);
+            for r in &self.sections[14].rows.summary {
+                ui.strong(format_size(r.size));
+                ui.label(r.path.display().to_string());
+            }
+            if self.sections[14].rows.summary.is_empty() {
+                ui.label("Синхронизированные папки не найдены.");
+            } else if ui.button("Обсудить OneDrive").clicked() {
+                self.active = Some(14);
+            }
+            return;
+        }
+        ui.small(format!(
+            "Копии от 100 МБ и похожие папки от 1 ГБ. Проверка читает содержимое. Недоступных папок на диске — {}.",
+            self.skipped
+        ));
+        let mut shown = 0;
+        for (i, f) in self.findings.iter().enumerate() {
+            let duplicate = f.other.is_some();
+            if self.filter != 0 && self.filter != if duplicate { 1 } else { 2 } {
+                continue;
+            }
+            if shown == self.limit {
+                if ui.button("Ещё 20").clicked() {
+                    self.limit += 20;
+                }
+                break;
+            }
+            shown += 1;
+            ui.push_id(i, |ui| {
+                egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(10.).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let result = self.jobs.get(&i).and_then(|r| r.0.result.lock().unwrap().clone());
+                    let verified = matches!(result, Some(Ok(_)));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format_size(f.bytes)).color(ui.visuals().hyperlink_color).size(18.).strong());
+                        ui.strong(f.path.file_name().unwrap_or_default().to_string_lossy());
+                        ui.weak(if verified && duplicate && !f.partial { "Совпадение содержимого" } else { f.kind });
+                    });
+                    for (p, d) in std::iter::once((&f.path, f.disk)).chain(f.other.iter().map(|p| (p, f.other_disk))) {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.link("Показать").clicked() {
+                                actions.push(Action::HideTool);
+                                actions.push(Action::ShowInFolder(p.clone()));
+                            }
+                            ui.add(egui::Label::new(p.display().to_string()).wrap());
+                        });
+                        if !verified
+                            && let Some(n) = d
+                            && n != f.bytes
+                        {
+                            ui.small(format!("Оценка на диске ≈ {}", format_size(n)));
+                        }
+                    }
+                    if f.partial {
+                        ui.small("Состав различается. Сверяем только общие пути одинакового размера. В итог не входит.");
+                        if let Some(run) = self.jobs.get(&i) {
+                            ui.strong(format!(
+                                "Совпало по содержимому · {}    Различий в записях · {}",
+                                format_size(run.0.matched.load(Relaxed)),
+                                run.0.different.load(Relaxed)
+                            ));
+                        }
+                    }
+                    if !duplicate {
+                        ui.small("Проверьте исходники, сохранённые выпуски и доступ к зависимостям. Восстановление потребует пересборки.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(result) = result {
+                            match result {
+                                Ok((a, b)) => {
+                                    ui.strong(if duplicate {
+                                        format!("Занято без общих ссылок · {} и {}", format_size(a), format_size(b))
+                                    } else {
+                                        format!("Занято без общих ссылок · {}", format_size(a))
+                                    });
+                                }
+                                Err(e) => {
+                                    ui.colored_label(ui.visuals().warn_fg_color, format!("Не подтверждено · {e}"));
+                                }
+                            }
+                        } else if let Some(run) = self.jobs.get(&i) {
+                            ui.spinner();
+                            ui.label(format!(
+                                "{} из {} файлов · {}",
+                                run.0.done.load(Relaxed),
+                                f.files,
+                                format_size(run.0.read.load(Relaxed))
+                            ));
+                            if ui.button("Остановить").clicked() {
+                                run.0.stop.store(true, Relaxed);
+                            }
+                            return;
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(if duplicate {
+                                    "Сверить содержимое"
+                                } else {
+                                    "Измерить на диске"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.jobs.insert(i, insights::Job::start(f.clone()));
+                            ui.ctx().request_repaint();
+                        }
+                        let section = if duplicate { 12 } else { 13 };
+                        let review = &mut self.sections[section].rows;
+                        if review.summary.iter().any(|r| r.path == f.path) && ui.button("Обсудить риски").clicked() {
+                            for r in &mut review.summary {
+                                r.marked = r.path == f.path;
+                            }
+                            self.active = Some(section);
+                        }
+                    });
+                });
+            });
+        }
+        if shown == 0 {
+            ui.label("Подходящих объектов не найдено.");
+        }
     }
 }
