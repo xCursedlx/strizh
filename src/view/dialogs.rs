@@ -63,7 +63,7 @@ pub(super) fn window(
                 });
                 ui.add_space(gap);
                 let height = ctx.content_rect().height();
-                if height < 460. {
+                if height < 620. && id != Id::new("settings") && id != Id::new("dlg-trouble") {
                     // После масштабирования Windows доступная высота может быть меньше минимума окна.
                     let room = (height - 2. * f32::from(pad) - gap - 62.).max(80.);
                     ScrollArea::vertical().id_salt(("short-modal", id, opened)).max_height(room).auto_shrink([false, true]).show(ui, add);
@@ -113,7 +113,7 @@ fn caption(ui: &mut Ui, pal: &Palette, text: &str) {
 /// Кнопки внизу окна: (главная, отмена).
 pub(super) fn footer(ui: &mut Ui, pal: &Palette, ok: &str, enabled: bool, second: &str) -> (bool, bool) {
     ui.add_space(20.0);
-    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.), egui::Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let fill = if enabled { pal.accent } else { pal.hover };
         let col = if enabled { pal.on_accent } else { pal.text_faint };
@@ -435,12 +435,16 @@ impl App {
                 let r = window(ctx, &pal, "dlg-trouble", opened, 600.0, &title, |ui| {
                     ui.add(egui::Label::new(RichText::new(hint).color(pal.text_dim)).wrap());
                     ui.add_space(12.0);
-                    egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
-                        for l in ask.lines.iter().take(300) {
-                            ui.add(egui::Label::new(RichText::new(l).size(13.0).color(pal.text)).wrap().selectable(true));
-                            ui.add_space(8.0);
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(40.)
+                        .max_height((ctx.content_rect().height() - 294.).clamp(44., 240.))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for l in ask.lines.iter().take(300) {
+                                ui.add(egui::Label::new(RichText::new(l).size(13.0).color(pal.text)).wrap().selectable(true));
+                                ui.add_space(8.0);
+                            }
+                        });
                     let (again, skip) = footer(ui, &pal, "Повторить", true, if ask.full { "Остановить" } else { "Пропустить" });
                     if again || skip {
                         actions.push(Action::AnswerJob(job, again));
@@ -1000,22 +1004,26 @@ impl App {
 
 /// Крупный вариант ответа в окне: значок, заголовок, пояснение.
 fn choice(ui: &mut Ui, pal: &Palette, g: char, title: &str, hint: &str, primary: bool) -> bool {
-    let height = match pal.interface {
+    let width = ui.available_width();
+    let help = ui.painter().layout(hint.to_owned(), FontId::proportional(12.5), pal.text_dim, (width - 60.).max(1.));
+    let height: f32 = match pal.interface {
         Interface::Minimal => 44.,
         Interface::Fluent => 58.,
         Interface::Pro => 48.,
         _ => 52.,
     };
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-    let resp = resp.say(Wt::Button, format!("{title}. {hint}")).on_hover_text(hint);
+    let height = height.max(help.size().y + 32.);
+    let (r, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let resp = resp.say(Wt::Button, format!("{title}. {hint}")).on_hover_text(format!("{title}\n{hint}"));
     let k = anim::flag(ui.ctx(), resp.id.with("hv"), resp.hovered(), 0.1);
     let p = ui.painter();
     let line = if primary { pal.accent } else { mix(pal.card_border, pal.accent, k * 0.6) };
     p.rect(r, rad(10), mix(pal.card, pal.hover_solid(), k), Stroke::new(1.0, line), StrokeKind::Inside);
     paint_glyph(p, pos2(r.left() + 24.0, r.center().y), g, 16.0, pal.accent);
-    p.text(pos2(r.left() + 48.0, r.center().y - 17.), Align2::LEFT_TOP, title, semibold(14.0), pal.text);
-    let h = elided(p, hint, FontId::proportional(12.0), pal.text_dim, r.width() - 60.0);
-    p.galley(pos2(r.left() + 48.0, r.center().y + 3.), h, pal.text_dim);
+    let caption = elided(p, title, semibold(14.), pal.text, (r.width() - 60.).max(1.));
+    let top = r.center().y - (help.size().y + 20.) / 2.;
+    p.galley(pos2(r.left() + 48., top), caption, pal.text);
+    p.galley(pos2(r.left() + 48., top + 20.), help, pal.text_dim);
     resp.clicked()
 }
 

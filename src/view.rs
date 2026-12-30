@@ -25,6 +25,8 @@ use crate::palette::Target;
 use crate::platform::{self, Drive, DriveKind};
 use crate::theme::{Palette, ThemeChoice, mix, rad};
 
+#[cfg(test)]
+mod audit;
 mod dialogs;
 mod journal;
 mod md;
@@ -1619,12 +1621,15 @@ impl App {
             if focused || can_run { pal.accent } else { pal.text_dim },
         );
         let minimal = pal.interface == Interface::Minimal;
+        let shortcut = crate::keys::label("Ctrl+F").replace('+', " ");
+        let shortcut_w = ui.painter().layout_no_wrap(shortcut.clone(), FontId::proportional(11.), pal.text_faint).size().x + 12.;
+        let show_shortcut = !minimal && !shortcut.is_empty() && rect.width() >= shortcut_w + 154.;
         let mut right_pad = if has_text {
             36.
-        } else if minimal {
+        } else if !show_shortcut {
             10.
         } else {
-            62.
+            shortcut_w + 16.
         };
         if has_text && pal.interface != Interface::Personal && rect.width() >= 198. && (!pending || can_run) {
             let label = search_badge(pal.interface, t.view.len(), pending, running, search.is_some_and(|s| s.truncated));
@@ -1659,7 +1664,7 @@ impl App {
             right_pad += bw + 3.;
         }
         let text_rect = Rect::from_min_max(rect.min + vec2(34.0, 0.0), rect.max - vec2(right_pad, 0.0));
-        let hint = if minimal {
+        let hint = if minimal || text_rect.width() < 135. {
             if !enabled {
                 "Все диски".to_owned()
             } else if deep {
@@ -1677,7 +1682,7 @@ impl App {
             "Поиск на всех дисках".to_string()
         };
         let t = self.tab_mut();
-        let name = if minimal { format!("{} · {}", hint, title) } else { hint.clone() };
+        let name = if minimal || text_rect.width() < 135. { format!("{} · {}", hint, title) } else { hint.clone() };
         let resp = ui
             .add_enabled_ui(true, |ui| {
                 ui.put(
@@ -1714,9 +1719,9 @@ impl App {
             if cresp.clicked() {
                 actions.push(Action::ClearSearch);
             }
-        } else if !minimal {
-            let kr = Rect::from_center_size(pos2(rect.right() - 32.0, rect.center().y), vec2(46.0, 20.0));
-            let key = crate::keys::label("Ctrl+F").replace('+', " ");
+        } else if show_shortcut {
+            let kr = Rect::from_center_size(pos2(rect.right() - 8. - shortcut_w / 2., rect.center().y), vec2(shortcut_w, 20.0));
+            let key = shortcut;
             ui.painter().with_clip_rect(kr).rect_stroke(kr, rad(5), Stroke::new(1.0, pal.border), StrokeKind::Inside);
             ui.painter().with_clip_rect(kr).text(kr.center(), Align2::CENTER_CENTER, key, FontId::proportional(11.0), pal.text_faint);
         }
@@ -5370,15 +5375,31 @@ fn settings_group(ui: &mut Ui, pal: &Palette, title: &str, add: impl FnOnce(&mut
 
 fn settings_row(ui: &mut Ui, pal: &Palette, title: &str, hint: &str, controls: impl FnOnce(&mut Ui)) {
     let w = ui.available_width();
-    let h = if hint.is_empty() { 44.0 } else { 54.0 };
+    if w < 510. {
+        ui.add_space(7.);
+        ui.label(RichText::new(title).size(14.).color(pal.text));
+        if !hint.is_empty() {
+            ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(pal.text_dim)).wrap());
+        }
+        ui.add_space(4.);
+        ui.allocate_ui_with_layout(vec2(w, 34.), egui::Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+            ui.spacing_mut().item_spacing = vec2(4., 4.);
+            ui.data_mut(|d| d.insert_temp(Id::new("row-title"), title.to_string()));
+            controls(ui);
+            ui.data_mut(|d| d.remove_temp::<String>(Id::new("row-title")));
+        });
+        ui.add_space(7.);
+        return;
+    }
+    let h = if hint.is_empty() { 44.0 } else { 58.0 };
     ui.allocate_ui_with_layout(vec2(w, h), egui::Layout::left_to_right(Align::Center), |ui| {
         ui.set_min_height(h);
-        let text_w = (w * 0.5).max(180.0);
+        let text_w = (w * 0.50).min(w - 306.);
         ui.allocate_ui_with_layout(vec2(text_w, h), egui::Layout::top_down(Align::Min), |ui| {
             ui.add_space(if hint.is_empty() { 12.0 } else { 8.0 });
             ui.label(RichText::new(title).size(14.0).color(pal.text));
             if !hint.is_empty() {
-                ui.add(egui::Label::new(RichText::new(hint).size(11.5).color(pal.text_faint)).truncate()).on_hover_text(hint);
+                ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(pal.text_dim)).wrap());
             }
         });
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {

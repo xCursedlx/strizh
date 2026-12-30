@@ -55,59 +55,96 @@ fn rgb(c: [u8; 3]) -> Color32 {
 impl App {
     pub(super) fn settings_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let pal = self.pal;
-        let h = (ctx.content_rect().height() - 190.0).clamp(280.0, 600.0);
+        if self.key_wait.is_none() && !Popup::is_any_open(ctx) && self.cmdk.is_none() {
+            let step = ctx.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::COMMAND, Key::PageDown) {
+                    1
+                } else if i.consume_key(egui::Modifiers::COMMAND, Key::PageUp) {
+                    PAGES.len() - 1
+                } else {
+                    0
+                }
+            });
+            if step != 0 {
+                self.settings_page = (self.settings_page + step) % PAGES.len();
+            }
+        }
+        let h = (ctx.content_rect().height() - 144.0).clamp(132.0, 600.0);
         let mut l = self.settings.look.clone();
         let (closed, outside) = window(ctx, &pal, "settings", self.settings_opened, 860.0, "Настройки", |ui| {
             let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-            let nav = Rect::from_min_size(area.min, vec2(190.0, h));
-            // В низком окне строки сжимаются, чтобы поместились все.
-            let step = (h / PAGES.len() as f32).min(match pal.interface {
-                Interface::Minimal => 32.,
-                Interface::Pro => 36.,
-                Interface::Fluent => 46.,
-                Interface::Personal => 40.,
-            });
-            if h >= step * PAGES.len() as f32 + 36. {
-                ui.painter().text(
-                    nav.left_bottom() + vec2(12., -10.),
-                    Align2::LEFT_BOTTOM,
-                    pal.interface.label().0,
-                    semibold(13.),
-                    pal.accent,
-                );
-            }
-            for (i, (g, name)) in PAGES.iter().enumerate() {
-                let r = Rect::from_min_size(nav.min + vec2(0.0, i as f32 * step), vec2(nav.width(), step - 4.0));
-                let resp = ui.interact(r, Id::new(("set-page", i)), Sense::click());
-                let on = self.settings_page == i;
-                let resp = resp.say_on(Wt::Tab, on, *name);
-                ui.painter().rect_filled(
-                    r,
-                    rad(9),
-                    if on && pal.interface == Interface::Minimal {
-                        Color32::TRANSPARENT
-                    } else if on {
-                        pal.selection
-                    } else {
-                        hover_fill(ui, resp.id, resp.hovered(), &pal)
-                    },
-                );
-                if on && matches!(pal.interface, Interface::Minimal | Interface::Pro) {
-                    ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(0., 5.), vec2(3., r.height() - 10.)), rad(2), pal.accent);
-                }
-                paint_glyph(ui.painter(), pos2(r.left() + 20.0, r.center().y), *g, 15.0, if on { pal.accent } else { pal.text_dim });
-                let f = if on { semibold(14.0) } else { FontId::proportional(14.0) };
-                ui.painter().text(pos2(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, *name, f, pal.text);
-                use crate::update::State;
-                if i == PAGES.len() - 1 && matches!(self.update, State::Found(_) | State::Loading(..) | State::Ready(..)) {
-                    ui.painter().circle_filled(pos2(r.right() - 14.0, r.center().y), 4.0, pal.accent);
-                }
-                if resp.clicked() {
-                    self.settings_page = i;
+            let page = if area.width() < 796. || h < 264. {
+                let mut header =
+                    ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(area.min, vec2(area.width(), 36.))).id_salt("section"));
+                header.spacing_mut().interact_size.y = 32.;
+                let mut page = self.settings_page.min(PAGES.len() - 1);
+                egui::ComboBox::from_id_salt("section-picker")
+                    .width(area.width())
+                    .height((h - 16.).max(96.))
+                    .selected_text(format!("Раздел · {}", PAGES[page].1))
+                    .show_ui(&mut header, |ui| {
+                        for (i, (_, name)) in PAGES.iter().enumerate() {
+                            ui.selectable_value(&mut page, i, *name);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Сменить раздел · Ctrl+PgUp / Ctrl+PgDn");
+                if page != self.settings_page {
+                    self.settings_page = page;
                     self.key_wait = None;
                 }
-            }
-            let page = Rect::from_min_max(pos2(nav.right() + 22.0, area.top()), area.max);
+                Rect::from_min_max(area.min + vec2(0., 42.), area.max)
+            } else {
+                let nav = Rect::from_min_size(area.min, vec2(190.0, h));
+                // В низком окне строки сжимаются, чтобы поместились все.
+                let step = (h / PAGES.len() as f32).min(match pal.interface {
+                    Interface::Minimal => 32.,
+                    Interface::Pro => 36.,
+                    Interface::Fluent => 46.,
+                    Interface::Personal => 40.,
+                });
+                if h >= step * PAGES.len() as f32 + 36. {
+                    ui.painter().text(
+                        nav.left_bottom() + vec2(12., -10.),
+                        Align2::LEFT_BOTTOM,
+                        pal.interface.label().0,
+                        semibold(13.),
+                        pal.accent,
+                    );
+                }
+                for (i, (g, name)) in PAGES.iter().enumerate() {
+                    let r = Rect::from_min_size(nav.min + vec2(0.0, i as f32 * step), vec2(nav.width(), step - 4.0));
+                    let resp = ui.interact(r, Id::new(("set-page", i)), Sense::click());
+                    let on = self.settings_page == i;
+                    let resp = resp.say_on(Wt::Tab, on, *name).on_hover_text("Сменить раздел · Ctrl+PgUp / Ctrl+PgDn");
+                    ui.painter().rect_filled(
+                        r,
+                        rad(9),
+                        if on && pal.interface == Interface::Minimal {
+                            Color32::TRANSPARENT
+                        } else if on {
+                            pal.selection
+                        } else {
+                            hover_fill(ui, resp.id, resp.hovered(), &pal)
+                        },
+                    );
+                    if on && matches!(pal.interface, Interface::Minimal | Interface::Pro) {
+                        ui.painter().rect_filled(Rect::from_min_size(r.min + vec2(0., 5.), vec2(3., r.height() - 10.)), rad(2), pal.accent);
+                    }
+                    paint_glyph(ui.painter(), pos2(r.left() + 20.0, r.center().y), *g, 15.0, if on { pal.accent } else { pal.text_dim });
+                    let f = if on { semibold(14.0) } else { FontId::proportional(14.0) };
+                    ui.painter().text(pos2(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, *name, f, pal.text);
+                    use crate::update::State;
+                    if i == PAGES.len() - 1 && matches!(self.update, State::Found(_) | State::Loading(..) | State::Ready(..)) {
+                        ui.painter().circle_filled(pos2(r.right() - 14.0, r.center().y), 4.0, pal.accent);
+                    }
+                    if resp.clicked() {
+                        self.settings_page = i;
+                        self.key_wait = None;
+                    }
+                }
+                Rect::from_min_max(pos2(nav.right() + 22.0, area.top()), area.max)
+            };
             let mut c = ui.new_child(UiBuilder::new().max_rect(page).id_salt("set-body"));
             ScrollArea::vertical().id_salt(("set", self.settings_page)).auto_shrink(false).show(&mut c, |ui| {
                 ui.spacing_mut().item_spacing.y = match pal.interface {
@@ -173,10 +210,21 @@ impl App {
                 StrokeKind::Inside,
             );
             p.text(r.center_bottom() + vec2(0., 13.), Align2::CENTER_CENTER, name, semibold(14.), pal.text);
+            response.clone().on_hover_text(hint);
             p.text(
                 r.center_bottom() + vec2(0., 32.),
                 Align2::CENTER_CENTER,
-                if on { "Выбран" } else { hint },
+                if on {
+                    "Выбран"
+                } else if width < 120. {
+                    match mode {
+                        Interface::Fluent => "Крупнее",
+                        Interface::Minimal => "Компактно",
+                        _ => "Фильтры",
+                    }
+                } else {
+                    hint
+                },
                 FontId::proportional(12.),
                 if on { pal.accent } else { pal.text_dim },
             );
@@ -200,7 +248,7 @@ impl App {
         );
         ui.collapsing("Готовые стили для текущего режима", |ui| {
             let presets = look::presets();
-            let per = 3;
+            let per = if ui.available_width() < 480. { 2 } else { 3 };
             let gap = 10.0;
             let w = (ui.available_width() - gap * (per as f32 - 1.0)) / per as f32;
             let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), presets.len().div_ceil(per) as f32 * 112.0), Sense::hover());
@@ -519,10 +567,11 @@ impl App {
         });
         head(ui, &pal, "Папки");
         group(ui, &pal, |ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
             let list = look::FOLDER_COLORS;
+            let cols = ((ui.available_width() / 46.).floor() as usize).clamp(1, list.len());
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), list.len().div_ceil(cols) as f32 * 46. + 6.), Sense::hover());
             for (i, (n, c)) in list.iter().enumerate() {
-                let c0 = pos2(r.left() + 20.0 + i as f32 * 46.0, r.center().y);
+                let c0 = r.min + vec2(23. + (i % cols) as f32 * 46., 26. + (i / cols) as f32 * 46.);
                 let b = Rect::from_center_size(c0, vec2(42.0, 42.0));
                 let resp = ui.interact(b, Id::new(("fold-col", i)), Sense::click());
                 let on = l.folder == Some(*c) || (i == 0 && l.folder.is_none());
@@ -538,6 +587,9 @@ impl App {
                     },
                 );
                 icons::paint_folder_as(ui.painter(), b.shrink(6.0), false, Some(*c), None);
+                if on {
+                    ui.painter().rect_stroke(b, rad(9), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+                }
                 if resp.on_hover_text(*n).say_on(Wt::RadioButton, on, format!("Цвет папок: {n}")).clicked() {
                     l.folder = (i > 0).then_some(*c);
                 }

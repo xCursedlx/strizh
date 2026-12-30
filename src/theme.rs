@@ -163,23 +163,28 @@ impl Palette {
                 *f = up(d(*f));
             }
         }
+        // Use the least favourable surface, including sidebar, menu and title bar.
+        let back = [p.content, p.chrome, p.menu, p.window, p.field, p.sidebar, p.card]
+            .into_iter()
+            .reduce(|a, b| if (luminance(a) > luminance(b)) == dark { a } else { b })
+            .unwrap();
         let accent = match look.accent {
             Accent::Own => Some(if dark { DUSK_DARK } else { DUSK_LIGHT }),
-            Accent::System => system,
+            Accent::System => system.or(Some([p.accent.r(), p.accent.g(), p.accent.b()])),
             Accent::Custom(c) => Some(c),
         };
         if let Some([r, g, b]) = accent {
-            let c = readable(Color32::from_rgb(r, g, b), p.content, 4.0);
+            let c = readable(Color32::from_rgb(r, g, b), back, 4.55);
             let a = |k: u8| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), k);
             p.accent = c;
             p.accent_hover = mix(c, if dark { Color32::WHITE } else { Color32::BLACK }, 0.15);
-            p.on_accent = if contrast(c, Color32::WHITE) >= 4.0 { Color32::WHITE } else { mix(c, Color32::BLACK, 0.85) };
+            p.on_accent = if dark { Color32::BLACK } else { Color32::WHITE };
             (p.selection, p.selection_hover, p.selection_border) = if dark { (a(34), a(48), a(107)) } else { (a(26), a(38), a(90)) };
             p.drive_bar = c;
         }
         // На цветном фоне второстепенный текст тоже должен читаться.
-        p.text_dim = readable(p.text_dim, p.window, 4.6);
-        p.text_faint = readable(p.text_faint, p.window, 4.0);
+        p.text_dim = readable(p.text_dim, back, 4.8);
+        p.text_faint = readable(p.text_faint, back, 4.55);
         p
     }
 }

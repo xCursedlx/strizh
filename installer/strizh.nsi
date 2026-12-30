@@ -8,7 +8,7 @@ ManifestDPIAware true
 ; APP_NAME — для папок и реестра, APP_TITLE — для людей.
 !define APP_NAME "Strizh"
 !define APP_TITLE "Стриж"
-!define APP_DISPLAY "5.0.0 Preview 13"
+!define APP_DISPLAY "5.0.0 Preview 14"
 !define APP_VERSION "5.0.0"
 !define APP_PUBLISHER "Стриж"
 !define APP_EXE "Strizh.exe"
