@@ -197,6 +197,8 @@ pub struct Job {
     pub done: AtomicU64,
     pub read: AtomicU64,
     pub matched: AtomicU64,
+    // Snapshot for nested comparisons, never used to authorise deletion.
+    nested: HashMap<PathBuf, AtomicU64>,
     pub different: AtomicU64,
     pub result: Mutex<Option<Result<(u64, u64), String>>>,
 }
@@ -207,8 +209,29 @@ impl Drop for Running {
     }
 }
 impl Job {
-    pub fn start(f: Finding) -> Running {
-        let job = Arc::new(Self::default());
+    fn for_scope(f: &Finding, rows: &[Finding]) -> Self {
+        let mut job = Self::default();
+        if let Some(other) = &f.other {
+            for child in rows.iter().filter(|c| c.partial && c.folder) {
+                if let Ok(rel) = child.path.strip_prefix(&f.path)
+                    && !rel.as_os_str().is_empty()
+                    && child.other.as_ref() == Some(&other.join(rel))
+                {
+                    job.nested.entry(child.path.clone()).or_default();
+                }
+            }
+        }
+        job
+    }
+
+    pub fn snapshot(&self, child: &Finding) -> Option<u64> {
+        let bytes = self.nested.get(&child.path)?;
+        self.result.lock().unwrap().as_ref()?.as_ref().ok()?;
+        Some(bytes.load(Relaxed))
+    }
+
+    pub fn start(f: Finding, rows: &[Finding]) -> Running {
+        let job = Arc::new(Self::for_scope(&f, rows));
         let worker = job.clone();
         std::thread::spawn(move || {
             let result = verify(&f, &worker).map_err(|e| e.to_string());
@@ -378,6 +401,13 @@ pub fn verify(f: &Finding, job: &Job) -> io::Result<(u64, u64)> {
                                 return Err(invalid());
                             }
                             right.fetch_add(unique_bytes(&two)?, Relaxed);
+                            if !job.nested.is_empty() {
+                                for parent in a.ancestors().skip(1).take_while(|p| *p != f.path) {
+                                    if let Some(total) = job.nested.get(parent) {
+                                        total.fetch_add(*len, Relaxed);
+                                    }
+                                }
+                            }
                         }
                         left.fetch_add(bytes, Relaxed);
                         job.done.fetch_add(1, Relaxed);
@@ -401,6 +431,36 @@ mod tests {
     use super::*;
     fn dir(name: &str) -> Node {
         Node { name: name.into(), files: 2, size: MIN, is_dir: true, ..Default::default() }
+    }
+    #[test]
+    fn nested_snapshot_counts_only_matching_pairs() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        let b = t.path().join("b");
+        for p in [&a, &b] {
+            fs::create_dir_all(p.join("inner/sub")).unwrap();
+            fs::write(p.join("inner/sub/same"), b"abcd").unwrap();
+            fs::write(p.join("inner/diff"), if p == &a { b"x" } else { b"y" }).unwrap();
+            fs::write(p.join("outside"), b"000").unwrap();
+        }
+        let pair = |rel: &str| {
+            let mut f = Finding::new(a.join(rel), &dir(rel), "test");
+            f.other = Some(b.join(rel));
+            f.partial = true;
+            f
+        };
+        let parent = pair("");
+        let rows = [pair("inner"), pair("inner/sub")];
+        let job = Job::for_scope(&parent, &rows);
+        let result = verify(&parent, &job).unwrap();
+        assert_eq!(job.snapshot(&rows[0]), None);
+        *job.result.lock().unwrap() = Some(Ok(result));
+        for row in &rows {
+            assert_eq!(job.snapshot(row), Some(4));
+        }
+        assert_eq!(job.matched.load(Relaxed), 7);
+        *job.result.lock().unwrap() = Some(Err("cancelled".into()));
+        assert_eq!(job.snapshot(&rows[1]), None);
     }
     #[test]
     fn collapse_nested_and_exclude_cloud() {

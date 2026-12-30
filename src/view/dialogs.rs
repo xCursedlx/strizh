@@ -471,7 +471,14 @@ impl App {
                     ui.add_space(14.0);
                     let forget = "Удалить только журнал. Файлы, включая временные, останутся на месте";
                     if let Some(p) = &l.last {
-                        ui.label(format!("Последний путь записи: {}", p.display()));
+                        if let Some(bytes) = l.possible_partial_bytes {
+                            ui.label(format!("Возможная незавершённая копия ({})", format_size(bytes)));
+                            ui.label("Файл мог быть заменён. Стриж оставит его на месте. После восстановления сравните его с оригиналом.");
+                            if ui.button("Скопировать путь к файлу").clicked() {
+                                actions.push(Action::CopyText(p.display().to_string()));
+                            }
+                        }
+                        ui.add(egui::Label::new(format!("Последний путь записи — {}", p.display())).wrap());
                     }
                     for (g, title, hint, go) in [
                         (glyph::CHECK, "Продолжить", "Сравним содержимое. Конфликты и незавершённые замены пропустим", true),

@@ -125,6 +125,8 @@ pub struct Lost {
     pub done: HashSet<usize>,
     /// Файл, на котором всё оборвалось: он мог записаться не целиком.
     pub last: Option<PathBuf>,
+    /// Размер при чтении журнала. Путь не подтверждает право удалить файл.
+    pub possible_partial_bytes: Option<u64>,
     file: fs::File,
     path: PathBuf,
 }
@@ -163,7 +165,17 @@ impl Lost {
         if !b.ends_with(b"\n") {
             file.write_all(b"\n").ok()?;
         }
-        Some(Lost { head, begun, done, last, file, path })
+        let possible_partial_bytes = last.as_deref().and_then(|p| {
+            let name = p.file_name()?.to_str()?;
+            if !name.starts_with("~strizh-") || !name.ends_with(".tmp")
+                || !p.starts_with(&head.dest) || p.components().any(|c| c == std::path::Component::ParentDir)
+            {
+                return None;
+            }
+            let m = p.symlink_metadata().ok()?;
+            m.is_file().then_some(m.len())
+        });
+        Some(Lost { head, begun, done, last, possible_partial_bytes, file, path })
     }
 
     pub fn into_trail(self) -> Trail {
@@ -468,10 +480,21 @@ mod tests {
         assert_eq!(fs::read_to_string(dst).ok().as_deref(), Some("new independent data"));
     }
     #[test]
+    fn recovery_partial_warning() {
+        let t = tempfile::tempdir().unwrap();
+        let l = broken_fixture(t.path(), TransferKind::Copy, false);
+        assert_eq!(l.possible_partial_bytes, Some(2));
+        let p = l.last.clone().unwrap();
+        fs::write(&p, b"independent").unwrap();
+        ops::resume(l, &prog(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(fs::read(p).unwrap(), b"independent");
+    }
+    #[test]
     fn rc_audit_resume_replaced_partial() {
         let t = tempfile::tempdir().unwrap();
         let l = broken(t.path(), TransferKind::Copy);
         let dst = l.head.items[0].1.join("b");
+        assert_eq!(l.possible_partial_bytes, None);
         write(&dst, "new independent data");
         ops::resume(l, &prog(), &AtomicBool::new(false)).unwrap();
         assert_eq!(fs::read_to_string(dst).ok().as_deref(), Some("new independent data"));

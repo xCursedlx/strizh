@@ -707,6 +707,19 @@ impl Center {
                             ui.small(format!("Оценка на диске ≈ {}", format_size(n)));
                         }
                     }
+                    let nested = if f.partial && !self.jobs.contains_key(&i) {
+                        self.jobs.iter().filter(|(index, _)| {
+                            let parent = &self.findings[**index];
+                            f.path.strip_prefix(&parent.path).is_ok_and(|rel| {
+                                parent.other.as_ref().is_some_and(|p| Some(p.join(rel)) == f.other)
+                            })
+                        }).filter_map(|(idx, run)| run.0.snapshot(f).map(|size| (self.findings[*idx].path.components().count(), size)))
+                          .max_by_key(|v| v.0).map(|v| v.1)
+                    } else { None };
+                    if let Some(n) = nested {
+                        ui.strong(format!("При сверке родительской папки совпало {}", format_size(n)));
+                        ui.small("Снимок на момент сверки. Если файлы менялись, проверьте ещё раз.");
+                    }
                     if f.partial {
                         ui.small("Состав различается. Сверяем только общие пути одинакового размера. В итог не входит.");
                         if let Some(run) = self.jobs.get(&i) {
@@ -750,7 +763,9 @@ impl Center {
                         if ui
                             .add_enabled(
                                 !busy,
-                                egui::Button::new(if duplicate {
+                                egui::Button::new(if nested.is_some() || (duplicate && verified) {
+                                    "Сверить заново"
+                                } else if duplicate {
                                     "Сверить содержимое"
                                 } else {
                                     "Измерить на диске"
@@ -758,7 +773,7 @@ impl Center {
                             )
                             .clicked()
                         {
-                            self.jobs.insert(i, insights::Job::start(f.clone()));
+                            self.jobs.insert(i, insights::Job::start(f.clone(), &self.findings));
                             ui.ctx().request_repaint();
                         }
                         let section = if duplicate { 12 } else { 13 };
