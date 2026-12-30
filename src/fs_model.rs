@@ -294,6 +294,9 @@ pub fn read_entries(dir: &Path, folders_only: bool, cancel: impl Fn() -> bool) -
             out.push(e);
         }
     }
+    if out.len() >= 4096 && out.capacity() - out.len() > out.len() / 8 {
+        out.shrink_to_fit();
+    }
     Ok(out)
 }
 

@@ -1544,8 +1544,7 @@ impl App {
             app.open_tab(p);
         }
         app.active = active;
-        app.refresh_drives(true);
-        std::thread::spawn(create::load_system);
+
         let first = app.tab().path.clone();
         app.folder_view(&first);
         // Панели прошлого раза, если открылись те же вкладки.
@@ -2035,6 +2034,10 @@ impl App {
     /// Время запуска и память — в журнал: по ним видно, не стала ли новая версия медленнее.
     pub fn measure(&mut self) {
         self.frames = self.frames.saturating_add(1);
+        if self.frames == 1 {
+            self.refresh_drives(false);
+            std::thread::spawn(create::load_system);
+        }
         if self.frames == 2 {
             self.settled = Some(Instant::now());
             if let Some((ms, _)) = platform::usage() {
@@ -5592,7 +5595,7 @@ impl App {
         for (m, s, c) in [(Modifiers::SHIFT, true, false), (ctrl, false, true), (Modifiers::NONE, false, false)] {
             let step = |dx: i32, dy: i32| -> usize {
                 match cur {
-                    Some(c) if l.items.len() == n => l.neighbor(c, dx, dy),
+                    Some(c) if l.len() == n => l.neighbor(c, dx, dy),
                     Some(c) => (c as i64 + (dx + dy) as i64).clamp(0, n as i64 - 1) as usize,
                     None => {
                         if dx + dy >= 0 {
@@ -5621,10 +5624,10 @@ impl App {
                 hit(step(-1, 0));
             }
             if consume(m, Key::PageDown) {
-                hit(cur.map(|c| if l.items.len() == n { l.page(c, true, vh) } else { (c + 10).min(n - 1) }).unwrap_or(0));
+                hit(cur.map(|c| if l.len() == n { l.page(c, true, vh) } else { (c + 10).min(n - 1) }).unwrap_or(0));
             }
             if consume(m, Key::PageUp) {
-                hit(cur.map(|c| if l.items.len() == n { l.page(c, false, vh) } else { c.saturating_sub(10) }).unwrap_or(0));
+                hit(cur.map(|c| if l.len() == n { l.page(c, false, vh) } else { c.saturating_sub(10) }).unwrap_or(0));
             }
             if consume(m, Key::Home) {
                 hit(0);
@@ -6271,7 +6274,13 @@ fn frame_probe() {
         return;
     }
     assert!(std::env::var_os("STRIZH_TEST_PROFILE").is_some());
-    let root = PathBuf::from(std::env::var_os("STRIZH_NAV_FIXTURE").unwrap()).join("Data100");
+    let scenario = std::env::var("STRIZH_PROBE").unwrap_or_default();
+    let (folder, n, frames) = match scenario.as_str() {
+        "photos" => ("Photos2048", 2048, 300),
+        "large" => ("Data100000", 100000, 300),
+        _ => ("Data100", 100, 61),
+    };
+    let root = PathBuf::from(std::env::var_os("STRIZH_NAV_FIXTURE").unwrap()).join(folder);
     assert!(root.is_dir());
     let start = Instant::now();
     let ctx = egui::Context::default();
@@ -6283,23 +6292,47 @@ fn frame_probe() {
         assert!(start.elapsed().as_secs() < 30);
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(app.tab().entries.len(), 100);
+    assert_eq!(app.tab().entries.len(), n);
     let list = start.elapsed().as_micros();
     let mut first = 0;
     let mut times = vec![];
-    for frame in 0..61 {
+    let mut uploaded = 0usize;
+    for frame in 0..frames {
         let t = Instant::now();
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1320., 840.))),
+        let stress = frames == 300;
+        if stress {
+            if frame % 100 == 0 {
+                app.settings.look = crate::look::Interface::MODES[frame / 100].initial();
+                app.settings.sort.grouped = false;
+            }
+            app.settings.view = if scenario == "photos" {
+                ViewMode::Gallery
+            } else {
+                [ViewMode::Details, ViewMode::List, ViewMode::Cards, ViewMode::Tiles, ViewMode::Gallery][frame / 20 % 5]
+            };
+            let y = app.tab().layout.height * (frame % 20) as f32 / 20.;
+            app.tab_mut().scroll_req = Some(y);
+        }
+        let w = if stress { [960., 1320., 1600., 1920.][frame % 4] } else { 1320. };
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, if stress { w * 0.625 } else { 840. }))),
             ..Default::default()
         };
+        if stress {
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some([1., 1.25, 1.5][frame / 100]);
+        }
         let mut result = ctx.run_ui(input, |ui| {
             app.process_messages();
             app.apply_theme(&ctx);
             app.thumbs.get_mut().poll(&ctx);
             app.draw(ui);
         });
+        uploaded += result.textures_delta.set.iter().filter(|(id, _)| **id != egui::TextureId::default()).count();
         result.textures_delta.clear();
+        if frame == 0 {
+            app.measure();
+        }
+        assert_eq!(app.tab().view.len(), n);
         let primitives = ctx.tessellate(result.shapes, result.pixels_per_point);
         assert!(!primitives.is_empty());
         if frame == 0 {
@@ -6308,6 +6341,17 @@ fn frame_probe() {
             times.push(t.elapsed().as_micros());
         }
     }
+    if scenario == "photos" {
+        assert!(uploaded > 100);
+    }
+    println!("PROBE {folder} {frames} {uploaded} {}", std::process::id());
     times.sort_unstable();
-    println!("FRAME {} {} {} {} {}", list, first, times[29], times[56], times.iter().sum::<u128>());
+    println!(
+        "FRAME {} {} {} {} {}",
+        list,
+        first,
+        times[(times.len() - 1) / 2],
+        times[(times.len() * 95).div_ceil(100) - 1],
+        times.iter().sum::<u128>()
+    );
 }

@@ -2647,7 +2647,7 @@ impl App {
         {
             let t = self.tab();
             if t.ensure_visible
-                && let Some(r) = t.cursor_index().and_then(|ci| t.layout.items.get(ci))
+                && let Some(r) = t.cursor_index().and_then(|ci| (ci < t.layout.len()).then(|| t.layout.rect(ci)))
             {
                 let head = if t.layout.table_header.is_some() { layout::TABLE_HEADER_H } else { 0.0 };
                 // Снизу лежит плашка действий: выделенная строка не должна под неё прятаться.
@@ -2708,8 +2708,8 @@ impl App {
             // даже если его прокрутили за край.
             let edit = self.rename.as_ref().filter(|r| r.tab == t.id).and_then(|r| t.index_of(&r.path));
             for vi in range {
-                let rect = t.layout.items[vi].translate(origin.to_vec2());
-                let style = t.layout.styles[vi];
+                let rect = t.layout.rect(vi).translate(origin.to_vec2());
+                let style = t.layout.style(vi);
                 // Вход в папку: элементы проявляются лесенкой и поднимаются на 10 px.
                 if edit == Some(vi) {
                     continue;
@@ -2721,8 +2721,8 @@ impl App {
                 self.draw_item(ui, vi, rect.translate(vec2(0.0, (1.0 - k) * 10.0)), style, k, drag_active, &mut zones, actions);
             }
             if let Some(vi) = edit {
-                let rect = t.layout.items[vi].translate(origin.to_vec2());
-                self.draw_item(ui, vi, rect, t.layout.styles[vi], 1.0, drag_active, &mut zones, actions);
+                let rect = t.layout.rect(vi).translate(origin.to_vec2());
+                self.draw_item(ui, vi, rect, t.layout.style(vi), 1.0, drag_active, &mut zones, actions);
             }
             // Шапка таблицы не уезжает вместе со строками: в длинной папке видно, где какой столбец.
             if let Some(y) = t.layout.table_header {
@@ -2769,7 +2769,7 @@ impl App {
                 let t = self.tab();
                 let mut sel = base;
                 for vi in t.layout.visible(band.top(), band.bottom()) {
-                    if t.layout.items[vi].intersects(band)
+                    if t.layout.rect(vi).intersects(band)
                         && let Some(e) = t.entry_at(vi)
                     {
                         sel.insert(e.path.clone());

@@ -67,9 +67,11 @@ fn cell(mode: ViewMode, tile: f32) -> Option<(Style, f32, f32, f32)> {
 
 #[derive(Debug, Clone, Default)]
 pub struct Layout {
+    // A uniform suffix needs one cell, even for millions of files.
+    uniform: Option<Grid>,
     /// Прямоугольник каждого элемента — в том же порядке, что и `view`.
-    pub items: Vec<Rect>,
-    pub styles: Vec<Style>,
+    items: Vec<Rect>,
+    styles: Vec<Style>,
     /// Заголовки разделов: прямоугольник, текст, число элементов.
     pub headers: Vec<(Rect, String, usize)>,
     /// Где рисовать шапку таблицы (y), если она нужна.
@@ -96,7 +98,9 @@ fn group_of(e: &Entry, key: SortKey, mixed: bool, now: SystemTime) -> Cow<'stati
 }
 
 pub fn build(entries: &[Entry], view: &[usize], p: Params, now: SystemTime) -> Layout {
-    let mut l = Layout { items: Vec::with_capacity(view.len()), styles: Vec::with_capacity(view.len()), cols: 1, ..Default::default() };
+    let uniform = p.group.is_none() && view.len() >= 256;
+    let cap = if uniform { 0 } else { view.len() };
+    let mut l = Layout { items: Vec::with_capacity(cap), styles: Vec::with_capacity(cap), cols: 1, ..Default::default() };
     let inner_w = (p.width - PAD_X * 2.0).max(120.0);
     let mut y = 8.0;
     let mut i = 0;
@@ -133,6 +137,16 @@ pub fn build(entries: &[Entry], view: &[usize], p: Params, now: SystemTime) -> L
         // Плитки растягиваются на всю ширину, чтобы справа не оставалось пустой полосы.
         let step = if view.len() - i >= cols { inner_w / cols as f32 } else { (inner_w / cols as f32).min(tw + 20.0) };
         let th = if th > 0.0 { th } else { step };
+        if uniform {
+            l.uniform = Some(Grid {
+                end: view.len(),
+                first: Rect::from_min_size(pos2(PAD_X, y), vec2(step - gap, th - gap)),
+                step: vec2(step, th),
+                style,
+            });
+            l.height = y + (view.len() - i).div_ceil(cols) as f32 * th + 90.;
+            return l;
+        }
         let mut col = 0;
         let mut group = Cow::Borrowed("");
         while i < view.len() {
@@ -166,6 +180,16 @@ pub fn build(entries: &[Entry], view: &[usize], p: Params, now: SystemTime) -> L
         l.table_header = Some(y);
         y += TABLE_HEADER_H + 4.0;
         let mut group = Cow::Borrowed("");
+        if uniform {
+            l.uniform = Some(Grid {
+                end: view.len(),
+                first: Rect::from_min_size(pos2(PAD_X - 4., y), vec2(inner_w + 8., p.row_h)),
+                step: vec2(0., p.row_h + ROW_GAP),
+                style: Style::Row,
+            });
+            l.height = y + (view.len() - i) as f32 * (p.row_h + ROW_GAP) + 90.;
+            return l;
+        }
         let start = i;
         while i < view.len() {
             let e = &entries[view[i]];
@@ -188,17 +212,52 @@ pub fn build(entries: &[Entry], view: &[usize], p: Params, now: SystemTime) -> L
     l
 }
 
+#[derive(Debug, Clone)]
+struct Grid {
+    end: usize,
+    first: Rect,
+    step: eframe::egui::Vec2,
+    style: Style,
+}
 impl Layout {
+    pub fn len(&self) -> usize {
+        self.uniform.as_ref().map_or(self.items.len(), |g| g.end)
+    }
+    pub fn rect(&self, i: usize) -> Rect {
+        if i < self.items.len() {
+            return self.items[i];
+        }
+        let grid = self.uniform.as_ref().expect("missing cell");
+        debug_assert!(i < grid.end);
+        let k = i - self.items.len();
+        grid.first.translate(vec2((k % self.cols) as f32 * grid.step.x, (k / self.cols) as f32 * grid.step.y))
+    }
+    pub fn style(&self, i: usize) -> Style {
+        self.styles.get(i).copied().unwrap_or_else(|| self.uniform.as_ref().unwrap().style)
+    }
+    fn partition(&self, pred: impl Fn(Rect) -> bool) -> usize {
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(self.rect(mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     /// Индексы элементов, пересекающих видимую полосу [top, bottom] (элементы упорядочены по y).
     pub fn visible(&self, top: f32, bottom: f32) -> std::ops::Range<usize> {
-        let start = self.items.partition_point(|r| r.bottom() < top);
-        let end = start + self.items[start..].partition_point(|r| r.top() <= bottom);
+        let start = self.partition(|r| r.bottom() < top);
+        let end = self.partition(|r| r.top() <= bottom).max(start);
         start..end
     }
 
     /// Соседний элемент при навигации стрелками.
     pub fn neighbor(&self, cur: usize, dx: i32, dy: i32) -> usize {
-        let n = self.items.len();
+        let n = self.len();
         if n == 0 {
             return 0;
         }
@@ -206,12 +265,12 @@ impl Layout {
         if dx != 0 {
             return (cur as i64 + dx as i64).clamp(0, n as i64 - 1) as usize;
         }
-        let c = self.items[cur];
+        let c = self.rect(cur);
         let candidates: Box<dyn Iterator<Item = usize>> = if dy > 0 { Box::new(cur + 1..n) } else { Box::new((0..cur).rev()) };
         let mut row_y: Option<f32> = None;
         let mut best: Option<(f32, usize)> = None;
         for k in candidates {
-            let r = self.items[k];
+            let r = self.rect(k);
             let same_line = (r.top() - c.top()).abs() < 1.0;
             if same_line {
                 continue;
@@ -231,16 +290,12 @@ impl Layout {
 
     /// Элемент на «странице» ниже/выше.
     pub fn page(&self, cur: usize, down: bool, viewport_h: f32) -> usize {
-        let n = self.items.len();
+        let n = self.len();
         if n == 0 {
             return 0;
         }
-        let y = self.items[cur.min(n - 1)].top() + if down { viewport_h } else { -viewport_h };
-        if down {
-            self.items.iter().position(|r| r.top() >= y).unwrap_or(n - 1)
-        } else {
-            self.items.iter().rposition(|r| r.top() <= y).unwrap_or(0)
-        }
+        let y = self.rect(cur.min(n - 1)).top() + if down { viewport_h } else { -viewport_h };
+        if down { self.partition(|r| r.top() < y).min(n - 1) } else { self.partition(|r| r.top() <= y).saturating_sub(1) }
     }
 }
 
@@ -382,6 +437,27 @@ mod tests {
         };
         assert_eq!(names(SortKey::Name), ["0–9", "А", "Другие"]);
         assert_eq!(names(SortKey::Size)[1..3], ["Средние, до 100 МБ", "Маленькие, до 1 МБ"]);
+    }
+
+    #[test]
+    fn virtual_cells_match_dense_prefix() {
+        let e: Vec<Entry> = (0..1000).map(|i| ent(&format!("f{i}"), i < 3, 0)).collect();
+        let v: Vec<usize> = (0..1000).collect();
+        for mode in [ViewMode::Details, ViewMode::Tiles, ViewMode::Cards, ViewMode::List, ViewMode::Gallery] {
+            let mut p = params(false, false);
+            p.mode = mode;
+            let a = build(&e, &v[..240], p, SystemTime::now());
+            let b = build(&e, &v, p, SystemTime::now());
+            assert!(b.uniform.is_some() && b.items.len() <= 3);
+            for i in 0..240 {
+                assert_eq!(a.style(i), b.style(i));
+                assert!((a.rect(i).min - b.rect(i).min).length() < 0.1);
+                assert!(b.visible(b.rect(i).top(), b.rect(i).bottom()).contains(&i));
+            }
+            assert!(b.visible(b.rect(999).center().y, b.height).contains(&999));
+            assert_eq!(b.page(999, true, 700.), 999);
+            assert_eq!(b.neighbor(999, 1, 0), 999);
+        }
     }
 
     #[test]
