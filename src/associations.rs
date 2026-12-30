@@ -379,6 +379,6 @@ mod tests {
         assert!(u.find("--restore-shell-bindings").unwrap() < u.find("Delete \"$INSTDIR").unwrap());
         assert!(!script.contains("taskkill") && !script.contains("Classes\\CLSID"));
         assert!(!script.contains("$INSTDIR${APP_EXE}"));
-        assert!(script.contains("Preview 12"));
+        assert!(script.contains(&format!("Preview {}", env!("CARGO_PKG_VERSION").rsplit('.').next().unwrap())));
     }
 }

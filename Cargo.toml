@@ -1,6 +1,6 @@
 [package]
 name = "strizh"
-version = "5.0.0-preview.12"
+version = "5.0.0-preview.13"
 edition = "2024"
 description = "Стриж — быстрый проводник для Windows 11"
 authors = ["Strizh"]

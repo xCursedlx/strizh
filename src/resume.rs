@@ -15,6 +15,10 @@ use crate::ops::TransferKind;
 pub struct Head {
     pub kind: TransferKind,
     pub dest: PathBuf,
+    #[serde(default)]
+    pub destination_id: Option<(u64, u64)>,
+    #[serde(default)]
+    pub source_ids: Vec<Option<(u64, u64)>>,
     /// Источник, место назначения и лежит ли там прежний файл, который надо заменить.
     pub items: Vec<(PathBuf, PathBuf, bool)>,
     /// Папки, слитые с существующими: после переноса удаляются, если опустели.
@@ -34,13 +38,17 @@ enum Line {
 }
 
 /// Мелкие переносы дневника не ведут: они быстрее, чем вопрос о продолжении.
-fn worth(files: u64, bytes: u64) -> bool {
+pub fn worth(files: u64, bytes: u64) -> bool {
     cfg!(test) || files > 200 || bytes > 100 << 20
 }
 
 fn dir() -> PathBuf {
     let d = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Strizh");
-    if cfg!(test) { std::env::temp_dir().join(format!("Strizh-test-copy-{:?}", std::thread::current().id())) } else { d }
+    if cfg!(test) {
+        std::env::temp_dir().join(format!("Strizh-test-copy-{}-{:?}", std::process::id(), std::thread::current().id()))
+    } else {
+        d
+    }
 }
 
 /// Открытый дневник. Заперт, пока идёт перенос; исчезает, когда перенос закончен.
@@ -50,7 +58,7 @@ pub struct Trail {
 }
 
 impl Trail {
-    pub fn start(head: Head) -> Option<Trail> {
+    pub fn start(mut head: Head) -> Option<Trail> {
         if !worth(head.files, head.bytes) {
             return None;
         }
@@ -60,30 +68,35 @@ impl Trail {
             let file = fs::File::create_new(&path)?;
             file.try_lock()?;
             let mut t = Trail { file: Some(file), path };
-            t.put(&Line::Head(head));
+            head.destination_id = crate::safety::stamp(&head.dest).map(|s| s.id);
+            head.source_ids = head.items.iter().map(|(src, _, _)| crate::safety::stamp(src).map(|s| s.id)).collect();
+            t.put(&Line::Head(head))?;
             t.file.as_ref().unwrap().sync_all()?;
             Ok(t)
         };
         make().ok()
     }
 
-    fn put(&mut self, l: &Line) {
-        if let (Some(f), Ok(mut b)) = (&mut self.file, serde_json::to_vec(l)) {
-            b.push(b'\n');
-            let _ = f.write_all(&b);
-        }
+    fn put(&mut self, l: &Line) -> std::io::Result<()> {
+        let f = self.file.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        let mut b = serde_json::to_vec(l)?;
+        b.push(b'\n');
+        f.write_all(&b)
+    }
+    pub fn preserve(mut self) -> std::io::Result<()> {
+        self.file.take().unwrap().sync_all()
     }
 
-    pub fn begin(&mut self, i: usize, to: &Path) {
-        self.put(&Line::Begin(i, to.to_path_buf()));
+    pub fn begin(&mut self, i: usize, to: &Path) -> std::io::Result<()> {
+        self.put(&Line::Begin(i, to.to_path_buf()))
     }
 
-    pub fn writing(&mut self, dst: &Path) {
-        self.put(&Line::File(dst.to_path_buf()));
+    pub fn writing(&mut self, dst: &Path) -> std::io::Result<()> {
+        self.put(&Line::File(dst.to_path_buf()))
     }
 
-    pub fn done(&mut self, i: usize) {
-        self.put(&Line::Done(i));
+    pub fn done(&mut self, i: usize) -> std::io::Result<()> {
+        self.put(&Line::Done(i))
     }
 
     /// Как при внезапном обрыве: дневник остаётся на диске.
@@ -97,7 +110,9 @@ impl Drop for Trail {
     fn drop(&mut self) {
         if let Some(f) = self.file.take() {
             drop(f);
-            let _ = fs::remove_file(&self.path);
+            if !std::thread::panicking() {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
 }
@@ -126,24 +141,28 @@ impl Lost {
         file.try_lock().ok()?; // перенос ещё идёт в другом окне
         let mut b = Vec::new();
         file.read_to_end(&mut b).ok()?;
-        let mut lines = b.split(|c| *c == b'\n').filter_map(|l| serde_json::from_slice::<Line>(l).ok());
-        let Some(Line::Head(head)) = lines.next() else {
-            // Оборвалось раньше, чем началось копирование.
-            drop(file);
-            let _ = fs::remove_file(&path);
+        let mut lines = b.split(|c| *c == b'\n').map(serde_json::from_slice::<Line>);
+        let Some(Ok(Line::Head(head))) = lines.next() else {
+            // An unknown .copy file is not ours to delete.
             return None;
         };
         let (mut begun, mut done, mut last) = (HashMap::new(), HashSet::new(), None);
         for l in lines {
             match l {
-                Line::Begin(i, to) => _ = begun.insert(i, to),
-                Line::File(p) => last = Some(p),
-                Line::Done(i) => _ = done.insert(i),
-                Line::Head(_) => {}
+                Ok(Line::Begin(i, to)) if i < head.items.len() => {
+                    begun.insert(i, to);
+                }
+                Ok(Line::File(p)) => last = Some(p),
+                Ok(Line::Done(i)) if i < head.items.len() && begun.contains_key(&i) => {
+                    done.insert(i);
+                }
+                _ => {}
             }
         }
         // Дальше дописываем с новой строки: последняя могла оборваться на полуслове.
-        let _ = file.write_all(b"\n");
+        if !b.ends_with(b"\n") {
+            file.write_all(b"\n").ok()?;
+        }
         Some(Lost { head, begun, done, last, file, path })
     }
 
@@ -168,6 +187,264 @@ pub fn lost() -> Vec<Lost> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    fn run_prompt(root: &Path, error: Option<i32>, retry: bool, lock: Option<fs::File>) -> ops::Report {
+        let p = prog();
+        {
+            let mut q = p.lock().unwrap();
+            q.interactive = true;
+            q.inject_error = error;
+        }
+        let c = Arc::new(AtomicBool::new(false));
+        let (worker, cancel, src, dst) = (p.clone(), c.clone(), root.join("s/data"), root.join("d"));
+        let marker = root.join("where");
+        let h = std::thread::spawn(move || {
+            fs::write(marker, super::dir().to_str().unwrap()).unwrap();
+            ops::transfer_report(&[src], &dst, TransferKind::Copy, Policy::KeepBoth, &worker, &cancel).unwrap()
+        });
+        let start = std::time::Instant::now();
+        let prompt = loop {
+            if let Some(q) = p.lock().unwrap().ask.clone() {
+                break q;
+            }
+            if h.is_finished() || start.elapsed().as_secs() > 10 {
+                c.store(true, std::sync::atomic::Ordering::Relaxed);
+                panic!("no prompt: {:?}", h.join().unwrap().failed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(prompt.full, error.is_some());
+        if lock.is_some() {
+            assert!(prompt.lines[0].contains("занят"), "{:?}", prompt.lines);
+        }
+        drop(lock);
+        p.lock().unwrap().answer = Some(retry);
+        h.join().unwrap()
+    }
+    #[test]
+    fn preview13_missing_completed_item() {
+        let t = tempfile::tempdir().unwrap();
+        let mut j = broken_fixture(t.path(), TransferKind::Copy, false);
+        j.done.insert(0);
+        fs::rename(t.path().join("dst/дело"), t.path().join("missing")).unwrap();
+        let r = ops::resume(j, &prog(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(r.done.len(), 1);
+        assert!(r.failed.iter().any(|e| e.contains("завершённой")));
+        assert!(t.path().join("src/дело/a").is_file());
+    }
+    #[test]
+    fn preview13_legacy_missing_ids() {
+        let t = tempfile::tempdir().unwrap();
+        let j = broken_fixture(t.path(), TransferKind::Copy, false);
+        let path = j.path.clone();
+        drop(j);
+        let b = fs::read_to_string(&path).unwrap();
+        let (header, rest) = b.split_once('\n').unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(header).unwrap();
+        for field in ["destination_id", "source_ids"] {
+            value["Head"].as_object_mut().unwrap().remove(field);
+        }
+        fs::write(&path, format!("{value}\n{rest}")).unwrap();
+        let j = Lost::open(path).unwrap();
+        assert!(j.head.destination_id.is_none());
+        let r = ops::resume(j, &prog(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(r.done.len(), 2);
+        assert!(r.failed.is_empty());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn preview13_exit_mid_write() {
+        if let Some(dir) = std::env::var_os("STRIZH_13_MID_WRITE") {
+            let t = PathBuf::from(dir);
+            let p = prog();
+            {
+                let mut q = p.lock().unwrap();
+                q.interactive = true;
+                q.exit_during_copy = true;
+            }
+            fs::write(t.join("where"), super::dir().to_str().unwrap()).unwrap();
+            let _ =
+                ops::transfer_report(&[t.join("s/data")], &t.join("d"), TransferKind::Copy, Policy::KeepBoth, &p, &AtomicBool::new(false));
+            panic!("expected mid-copy exit");
+        }
+        let t = setup13();
+        let src = t.path().join("s/data");
+        let bytes: Vec<_> = (0..16 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &bytes).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "resume::tests::preview13_exit_mid_write"])
+            .env("STRIZH_13_MID_WRITE", t.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(75));
+        let d = PathBuf::from(fs::read_to_string(t.path().join("where")).unwrap());
+        let j = Lost::open(d.read_dir().unwrap().next().unwrap().unwrap().path()).unwrap();
+        assert_eq!(j.left(), 1);
+        assert!(!t.path().join("d/data").exists());
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+        let r = ops::resume(j, &prog(), &AtomicBool::new(false)).unwrap();
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!(fs::read(t.path().join("d/data")).unwrap(), bytes);
+    }
+    fn setup13() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        write(&t.path().join("s/data"), "original payload");
+        fs::create_dir(t.path().join("d")).unwrap();
+        t
+    }
+    #[cfg(windows)]
+    #[test]
+    fn preview13_locked_retry_and_skip() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for retry in [false, true] {
+            let t = setup13();
+            let src = t.path().join("s/data");
+            let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&src).unwrap();
+            let r = run_prompt(t.path(), None, retry, Some(lock));
+            assert_eq!(r.failed.is_empty(), retry, "{:?}", r.failed);
+            assert_eq!(r.done.len(), usize::from(retry));
+            assert_eq!(fs::read(&src).unwrap(), b"original payload");
+            let dst = t.path().join("d/data");
+            if retry {
+                assert_eq!(fs::read(dst).unwrap(), b"original payload");
+            } else {
+                assert!(!dst.exists());
+            }
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn preview13_full_retry_and_stop() {
+        for retry in [false, true] {
+            let t = setup13();
+            let r = run_prompt(t.path(), Some(112), retry, None);
+            assert_eq!(r.failed.is_empty(), retry, "{:?}", r.failed);
+            let dst = t.path().join("d/data");
+            assert_eq!(fs::read(t.path().join("s/data")).unwrap(), b"original payload");
+            if !retry {
+                assert!(r.done.is_empty() && !dst.exists() && r.failed.iter().any(|e| e.contains("место")));
+                let d = fs::read_dir(t.path().join("d")).unwrap().next().unwrap().unwrap().path();
+                assert_eq!(fs::read(&d).unwrap(), b"partial");
+                let dir = PathBuf::from(fs::read_to_string(t.path().join("where")).unwrap());
+                let j = Lost::open(dir.read_dir().unwrap().next().unwrap().unwrap().path()).unwrap();
+                let r = ops::resume(j, &prog(), &AtomicBool::new(false)).unwrap();
+                assert!(r.failed.is_empty(), "{:?}", r.failed);
+            }
+            assert_eq!(fs::read(dst).unwrap(), b"original payload");
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn preview13_offline_reconnect() {
+        for code in [21, 64, 1167, 1117] {
+            let t = setup13();
+            let p = prog();
+            {
+                let mut q = p.lock().unwrap();
+                q.interactive = true;
+                q.inject_error = Some(code);
+            }
+            let src = t.path().join("s/data");
+            let dest = t.path().join("d");
+            let r =
+                ops::transfer_report(std::slice::from_ref(&src), &dest, TransferKind::Copy, Policy::KeepBoth, &p, &AtomicBool::new(false))
+                    .unwrap();
+            assert!(r.done.is_empty() && r.failed.iter().any(|s| s.contains("недоступен")));
+            assert!(!dest.join("data").exists());
+            let j = lost().pop().unwrap();
+            assert_eq!(j.left(), 1);
+            let r = ops::resume(j, &prog(), &AtomicBool::new(false)).unwrap();
+            assert!(r.failed.is_empty() && lost().is_empty());
+            assert_eq!(fs::read(dest.join("data")).unwrap(), fs::read(src).unwrap());
+        }
+    }
+    #[test]
+    fn preview13_reused_destination() {
+        let t = tempfile::tempdir().unwrap();
+        let j = broken_fixture(t.path(), TransferKind::Move, false);
+        let dest = t.path().join("dst");
+        let old = t.path().join("off");
+        fs::rename(&dest, &old).unwrap();
+        fs::create_dir(&dest).unwrap();
+        assert!(ops::resume(j, &prog(), &AtomicBool::new(false)).is_err());
+        assert_eq!(dest.read_dir().unwrap().count(), 0);
+        assert!(t.path().join("src/дело/a").exists());
+        fs::rename(&dest, t.path().join("other")).unwrap();
+        fs::rename(old, &dest).unwrap();
+        let r = ops::resume(lost().pop().unwrap(), &prog(), &AtomicBool::new(false)).unwrap();
+        assert!(r.failed.is_empty() && lost().is_empty());
+        assert_eq!(fs::read(dest.join("дело/b")).unwrap(), b"bbbbbbbbbb");
+    }
+    #[test]
+    fn preview13_reused_source() {
+        let t = tempfile::tempdir().unwrap();
+        let j = broken_fixture(t.path(), TransferKind::Move, false);
+        let src = t.path().join("src/один.txt");
+        fs::rename(&src, t.path().join("old")).unwrap();
+        write(&src, "other");
+        assert!(ops::resume(j, &prog(), &AtomicBool::new(false)).is_err());
+        assert_eq!(fs::read(src).unwrap(), b"other");
+        assert!(t.path().join("src/дело/a").exists());
+        lost().pop().unwrap().discard();
+    }
+    #[test]
+    fn preview13_torn_journal() {
+        let t = tempfile::tempdir().unwrap();
+        let j = broken_fixture(t.path(), TransferKind::Copy, false);
+        let path = j.path.clone();
+        drop(j);
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"Done\":900}\n{\"Done\":901}\n{\"Done\":902}\n{\"Beg").unwrap();
+        drop(f);
+        let j = Lost::open(path).unwrap();
+        assert_eq!(j.left(), 2);
+        let r = ops::resume(j, &prog(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(r.done.len(), 2);
+        assert!(r.failed.is_empty());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn preview13_process_exit() {
+        use std::os::windows::fs::OpenOptionsExt;
+        if let Some(dir) = std::env::var_os("STRIZH_13_CHILD") {
+            let t = PathBuf::from(dir);
+            let p = prog();
+            p.lock().unwrap().interactive = true;
+            let src = t.join("s/data");
+            let dst = t.join("d");
+            let jdir = super::dir();
+            fs::write(t.join("where"), jdir.to_str().unwrap()).unwrap();
+            let state = p.clone();
+            std::thread::spawn(move || {
+                for _ in 0..500 {
+                    if state.lock().unwrap().ask.is_some() {
+                        std::process::exit(73);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                std::process::exit(74);
+            });
+            let _ = ops::transfer_report(&[src], &dst, TransferKind::Copy, Policy::KeepBoth, &p, &AtomicBool::new(false));
+            panic!("expected lock");
+        }
+        let t = setup13();
+        let src = t.path().join("s/data");
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&src).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "resume::tests::preview13_process_exit"])
+            .env("STRIZH_13_CHILD", t.path())
+            .status()
+            .unwrap();
+        drop(lock);
+        assert_eq!(status.code(), Some(73));
+        let d = PathBuf::from(fs::read_to_string(t.path().join("where")).unwrap());
+        let j = Lost::open(d.read_dir().unwrap().next().unwrap().unwrap().path()).unwrap();
+        assert_eq!(j.left(), 1);
+        let r = ops::resume(j, &prog(), &AtomicBool::new(false)).unwrap();
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!(fs::read(t.path().join("d/data")).unwrap(), fs::read(src).unwrap());
+    }
+
     #[test]
     fn rc_audit_resume_different_bytes() {
         let t = tempfile::tempdir().unwrap();
@@ -237,10 +514,20 @@ mod tests {
         let partial = dest.join(if legacy { "дело/b" } else { "дело/~strizh-recovery.tmp" });
         fs::write(&partial, "bb").unwrap();
         let items = ["дело", "один.txt"].map(|n| (t.join("src").join(n), dest.join(n), false)).to_vec();
-        let mut j = Trail::start(Head { kind, dest: dest.clone(), items, merged: vec![], files: 4, bytes: 34 }).unwrap();
-        j.begin(0, &dest.join("дело"));
-        j.writing(&dest.join("дело/a"));
-        j.writing(&partial);
+        let mut j = Trail::start(Head {
+            destination_id: None,
+            source_ids: vec![],
+            kind,
+            dest: dest.clone(),
+            items,
+            merged: vec![],
+            files: 4,
+            bytes: 34,
+        })
+        .unwrap();
+        j.begin(0, &dest.join("дело")).unwrap();
+        j.writing(&dest.join("дело/a")).unwrap();
+        j.writing(&partial).unwrap();
         assert!(lost().is_empty(), "пока перенос идёт, предлагать нечего");
         j.abandon();
         let mut v = lost();
@@ -300,6 +587,8 @@ mod tests {
         let tmp = t.path().join("d/~strizh-1-77.tmp");
         fs::write(&tmp, "нов").unwrap();
         let head = Head {
+            destination_id: None,
+            source_ids: vec![],
             kind: TransferKind::Copy,
             dest: t.path().join("d"),
             items: vec![(src, dst.clone(), true)],
@@ -308,8 +597,8 @@ mod tests {
             bytes: 9,
         };
         let mut j = Trail::start(head).unwrap();
-        j.begin(0, &tmp);
-        j.writing(&tmp);
+        j.begin(0, &tmp).unwrap();
+        j.writing(&tmp).unwrap();
         j.abandon();
         let r = ops::resume(lost().pop().unwrap(), &prog(), &AtomicBool::new(false)).unwrap();
         assert!(!r.failed.is_empty());

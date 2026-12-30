@@ -35,6 +35,10 @@ pub struct Progress {
     pub answer: Option<bool>,
     #[cfg(test)]
     pub fail_once: Option<PathBuf>,
+    #[cfg(test)]
+    pub inject_error: Option<i32>,
+    #[cfg(test)]
+    pub exit_during_copy: bool,
 }
 
 /// Что не получилось и ждёт решения.
@@ -100,13 +104,19 @@ fn err_ctx(e: io::Error, what: &str, p: &Path) -> String {
 
 pub fn humanize_io(e: &io::Error) -> String {
     use io::ErrorKind::*;
+    if offline(e) {
+        return "диск или сетевой путь недоступен".into();
+    }
+    if is_full(e) {
+        return "недостаточно места на диске".into();
+    }
     match e.kind() {
         NotFound => "не найдено".into(),
         PermissionDenied => DENIED.into(),
         AlreadyExists => "уже существует".into(),
         _ => match e.raw_os_error() {
-            Some(32) => "файл занят другим процессом".into(),
-            Some(112) => "недостаточно места на диске".into(),
+            Some(32 | 33) => "файл занят другим процессом".into(),
+
             Some(223) => "файл слишком большой для этого диска (FAT32 хранит файлы до 4 ГБ)".into(),
             _ => e.to_string(),
         },
@@ -184,6 +194,8 @@ pub struct Report {
 enum Stop {
     Cancelled,
     Full,
+    Offline,
+    Journal,
 }
 
 struct Copier<'a> {
@@ -232,6 +244,9 @@ impl Work {
     }
 }
 
+fn offline(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(15 | 21 | 53 | 55 | 59 | 64 | 67 | 1117 | 1167 | 1231))
+}
 fn is_full(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::StorageFull || (cfg!(windows) && matches!(e.raw_os_error(), Some(39 | 112)))
 }
@@ -357,7 +372,11 @@ pub fn transfer_report(
         } else if asks {
             let items = rest.iter().map(|r| (r.src.clone(), r.target.clone(), r.replace)).collect();
             let (dest, merged) = (dest_dir.to_path_buf(), plan.merged.clone());
-            trail = Trail::start(Head { kind, dest, items, merged, files, bytes });
+            trail = Trail::start(Head { destination_id: None, source_ids: vec![], kind, dest, items, merged, files, bytes });
+            if trail.is_none() && crate::resume::worth(files, bytes) {
+                rest.clear();
+                out.failed.push("Не удалось создать журнал. Проверьте права и место на системном диске. Копирование не начато.".into());
+            }
         }
     }
     let c = Copier::new(progress, cancel, dest_dir, kind, trail);
@@ -367,9 +386,21 @@ pub fn transfer_report(
 /// Продолжает перенос, который оборвался вместе с программой.
 /// Ошибка — если папка назначения пока недоступна; дневник тогда остаётся.
 pub fn resume(lost: Lost, progress: &SharedProgress, cancel: &AtomicBool) -> Result<Report, String> {
-    let Head { kind, dest, items, merged: _, files, bytes } = lost.head.clone();
+    let Head { destination_id, source_ids, kind, dest, items, merged: _, files, bytes } = lost.head.clone();
     if !dest.is_dir() {
         return Err(format!("Папка «{}» недоступна. Подключите диск и запустите Стриж снова", dest.display()));
+    }
+    if destination_id.is_some_and(|id| crate::safety::stamp(&dest).map(|s| s.id) != Some(id)) {
+        return Err("Папка назначения изменилась. Подключите исходный диск. Журнал сохранён.".into());
+    }
+    for (n, (src, _, replace)) in items.iter().enumerate() {
+        if !replace
+            && !lost.done.contains(&n)
+            && (src.symlink_metadata().is_err()
+                || source_ids.get(n).copied().flatten().is_some_and(|id| crate::safety::stamp(src).map(|s| s.id) != Some(id)))
+        {
+            return Err(format!("Источник «{}» недоступен или заменён. Журнал сохранён.", src.display()));
+        }
     }
     {
         let mut p = progress.lock().unwrap();
@@ -389,11 +420,16 @@ pub fn resume(lost: Lost, progress: &SharedProgress, cancel: &AtomicBool) -> Res
     for (n, (src, target, replace)) in items.into_iter().enumerate() {
         let to = lost.begun.get(&n).cloned();
         if lost.done.contains(&n) {
-            let (f, b) = measure(std::slice::from_ref(&src));
+            let completed = to.unwrap_or(target);
+            if completed.symlink_metadata().is_err() {
+                out.failed.push(format!("Нет ранее завершённой копии «{}». Проверьте её вручную.", completed.display()));
+                continue;
+            }
+            let (f, b) = measure(std::slice::from_ref(&completed));
             let mut p = progress.lock().unwrap();
             p.done_files += f;
             p.done_bytes += b;
-            out.done.push((src, to.unwrap_or(target)));
+            out.done.push((src, completed));
         } else if replace {
             out.failed.push(format!(
                 "Замена «{}» прервалась. Обе версии оставлены, повторите замену вручную. Временный путь: {}",
@@ -421,13 +457,18 @@ fn carry(
     mut out: Report,
 ) -> Result<Report, String> {
     let (kind, asks) = (c.kind, c.progress.lock().unwrap().interactive);
+    let mut interrupted = false;
     let mut works: Vec<Work> = Vec::with_capacity(rest.len());
     for (n, Item { src, target, replace }, begun) in rest {
         c.resumed = out.resumed || begun.is_some();
         let begun_missing = begun.is_none();
         let to = begun.unwrap_or_else(|| if replace { temp_beside(&target) } else { free_target(target.clone()) });
         if let Some(t) = c.trail.as_mut().filter(|_| begun_missing) {
-            t.begin(n, &to);
+            if t.begin(n, &to).is_err() {
+                interrupted = true;
+                stopped(Stop::Journal, &mut out);
+                break;
+            }
         }
         let mut w = Work { n, src, to, target, replace, failed: Vec::new(), redo: Vec::new(), copied: Vec::new() };
         let r = if c.cancel.load(Ordering::Relaxed) { Err(Stop::Cancelled) } else { c.copy(&w.src, &w.to) };
@@ -435,6 +476,7 @@ fn carry(
         match r {
             Ok(()) => works.push(w),
             Err(stop) => {
+                interrupted = true;
                 stopped(stop, &mut out);
                 break;
             }
@@ -446,7 +488,7 @@ fn carry(
     // лечит: о ней отдельный разговор.
     loop {
         let again = |w: &Work| w.redo.iter().any(|x| !is_denied(&x.why));
-        if !asks || out.cancelled || (busy.is_empty() && !works.iter().any(again)) {
+        if interrupted || !asks || out.cancelled || (busy.is_empty() && !works.iter().any(again)) {
             break;
         }
         let lines = busy.iter().map(|(p, _, e)| format!("Не удалось переместить «{}»: {}", p.display(), humanize_io(e)));
@@ -485,6 +527,7 @@ fn carry(
             match r {
                 Ok(()) => i += 1,
                 Err(stop) => {
+                    interrupted = true;
                     works.remove(i);
                     stopped(stop, &mut out);
                     break;
@@ -499,7 +542,11 @@ fn carry(
     for mut w in works {
         let whole = w.whole();
         w.failed.extend(w.redo.drain(..).map(|x| x.why));
-        if fs::symlink_metadata(&w.to).is_err() {
+        if let Err(e) = fs::symlink_metadata(&w.to) {
+            if whole || offline(&e) || !c.dest.is_dir() {
+                interrupted = true;
+                out.failed.push(err_ctx(e, "Копия недоступна, исходник сохранён", &w.to));
+            }
             if !whole && w.failed.iter().all(|e| is_denied(e)) {
                 out.denied.push(w.src);
             }
@@ -516,6 +563,14 @@ fn carry(
             }
             continue;
         }
+        if !whole && kind == TransferKind::Copy {
+            if !w.to.is_dir() {
+                continue;
+            }
+            // A partial directory can be inspected but is never marked complete in the journal.
+            out.done.push((w.src, w.to));
+            continue;
+        }
         if kind == TransferKind::Move && !whole {
             out.failed.push(format!("«{}» скопировано не полностью, поэтому исходное оставлено на месте", w.src.display()));
             continue;
@@ -525,13 +580,33 @@ fn carry(
             out.done.push((w.src, w.to));
         } else {
             out.failed.extend(left);
+            interrupted = true;
+            continue;
         }
-        if let Some(t) = &mut c.trail {
-            t.done(w.n);
+        if let Some(t) = &mut c.trail
+            && t.done(w.n).is_err()
+        {
+            interrupted = true;
+            stopped(Stop::Journal, &mut out);
         }
     }
-    put_in_place(staged, kind, &mut out);
-    if kind == TransferKind::Move {
+    if interrupted && let Some(t) = c.trail.take() {
+        match t.preserve() {
+            Ok(()) => out.failed.push("Журнал сохранён. После устранения причины перезапустите Стриж для продолжения.".into()),
+            Err(e) => out.failed.push(format!("Журнал мог записаться не полностью: {e}")),
+        }
+    }
+    if interrupted && !staged.is_empty() {
+        out.failed.push("Замены отменены после остановки переноса. Исходные файлы оставлены на месте.".into());
+        for s in staged {
+            if s.copied.is_some() {
+                out.failed.push(format!("Проверьте временную копию «{}»", s.temp.display()));
+            }
+        }
+    } else {
+        put_in_place(staged, kind, &mut out);
+    }
+    if kind == TransferKind::Move && !interrupted {
         // Папки, чьё содержимое слилось с существующими: удаляем, только если опустели.
         for d in merged.iter().rev() {
             let _ = fs::remove_dir(d);
@@ -543,6 +618,8 @@ fn carry(
 /// Перенос остановился посреди элемента.
 fn stopped(stop: Stop, out: &mut Report) {
     match stop {
+        Stop::Offline => out.failed.push("Диск или сетевой путь недоступен. Проверьте подключение.".into()),
+        Stop::Journal => out.failed.push("Не удалось записать журнал переноса. Проверьте место на системном диске.".into()),
         Stop::Cancelled => out.cancelled = true,
         Stop::Full => out.failed.push("Закончилось место на диске, остальное не перенесено".into()),
     }
@@ -587,6 +664,14 @@ enum CopiedKind {
 /// Убирает исходное после переноса на другой диск — только то, что действительно скопировано.
 /// Изменённое и добавленное за это время остаётся на месте. Ответ: что осталось и почему.
 fn remove_copied(v: &[Copied]) -> Vec<String> {
+    // Check the entire tree first. Repeat per file below in case the volume disappears mid-cleanup.
+    for c in v {
+        if let Some((dst, a, b)) = &c.proof
+            && (crate::safety::stamp(&c.path).as_ref() != Some(a) || crate::safety::stamp(dst).as_ref() != Some(b))
+        {
+            return vec![format!("«{}» или копия «{}» изменились либо недоступны. Исходник сохранён", c.path.display(), dst.display())];
+        }
+    }
     let mut left = Vec::new();
     // Папка записана раньше своего содержимого, поэтому идём с конца.
     for c in v.iter().rev() {
@@ -665,7 +750,7 @@ fn put_in_place(staged: Vec<Staged>, kind: TransferKind, out: &mut Report) {
     out.at = std::time::SystemTime::now();
     // Прежний файл не поместился в корзину и стёрт: возврат обещать нельзя.
     let lost = if bin { crate::platform::not_in_bin(&olds, from) } else { Vec::new() };
-    for s in ready {
+    for mut s in ready {
         // Источник, который не копировали, и так на своём месте.
         let undo = |s: &Staged| s.copied.is_none() || remove_any(&s.temp).is_ok();
         let mut aside = None;
@@ -706,8 +791,26 @@ fn put_in_place(staged: Vec<Staged>, kind: TransferKind, out: &mut Report) {
             out.replaced.push(s.target.clone());
         }
         if kind == TransferKind::Move
-            && let Some(v) = &s.copied
+            && let Some(v) = &mut s.copied
         {
+            for c in v.iter_mut() {
+                if let Some((dst, a, b)) = &mut c.proof
+                    && let Ok(rel) = dst.strip_prefix(&s.temp)
+                {
+                    let root = rel.as_os_str().is_empty();
+                    let new = if root { s.target.clone() } else { s.target.join(rel) };
+                    // A rename updates ChangeTime for the root file. Check its ID and bytes again.
+                    if root
+                        && let Some(now) = crate::safety::stamp(&new)
+                        && now.id == b.id
+                        && now.size == a.size
+                        && crate::safety::equal(&c.path, &new, &AtomicBool::new(false))
+                    {
+                        *b = now;
+                    }
+                    *dst = new;
+                }
+            }
             let left = remove_copied(v);
             if !left.is_empty() {
                 out.failed.extend(left);
@@ -842,6 +945,9 @@ impl<'a> Copier<'a> {
 
     /// Неудача, которую есть смысл повторить: `shown` — о чём сказать, `src` → `dst` — что повторить.
     fn fail(&mut self, e: io::Error, what: &str, shown: &Path, src: &Path, dst: &Path) -> Result<(), Stop> {
+        if offline(&e) || (e.kind() == io::ErrorKind::NotFound && !self.dest.is_dir()) {
+            return Err(Stop::Offline);
+        }
         if is_full(&e) {
             return Err(Stop::Full);
         }
@@ -878,8 +984,14 @@ impl<'a> Copier<'a> {
         }
         if !meta.is_dir() {
             let n = (self.failed.len(), self.redo.len());
+            let before = if self.kind == TransferKind::Move && !link && self.inside == 0 { crate::safety::stamp(src) } else { None };
             self.file(src, dst, &meta)?;
             if (self.failed.len(), self.redo.len()) == n {
+                if self.kind == TransferKind::Move && !link && self.inside == 0 && (before.is_none() || before != crate::safety::stamp(src))
+                {
+                    self.failed.push(format!("«{}» изменился или недоступен. Исходник сохранён", src.display()));
+                    return Ok(());
+                }
                 self.note(src, dst, if link { CopiedKind::Link } else { CopiedKind::File { len: meta.len(), time: meta.modified().ok() } });
             }
             return Ok(());
@@ -916,12 +1028,12 @@ impl<'a> Copier<'a> {
 
     fn note(&mut self, path: &Path, dst: &Path, kind: CopiedKind) {
         if self.kind == TransferKind::Move && self.inside == 0 {
-            let proof = if self.resumed && !matches!(kind, CopiedKind::Dir) {
+            let proof = if matches!(kind, CopiedKind::File { .. }) {
                 let (Some(a), Some(b)) = (crate::safety::stamp(path), crate::safety::stamp(dst)) else {
                     self.failed.push(format!("Не удалось проверить «{}». Исходник сохранён", path.display()));
                     return;
                 };
-                if !crate::safety::equal(path, dst, self.cancel) {
+                if a.id == b.id || a.size != b.size || (self.resumed && !crate::safety::equal(path, dst, self.cancel)) {
                     self.failed.push(format!("«{}» отличается от копии. Исходник сохранён", path.display()));
                     return;
                 }
@@ -954,19 +1066,23 @@ impl<'a> Copier<'a> {
             self.failed.push(format!("«{}» отличается от исходного или недоступен. Обе версии сохранены", dst.display()));
             return Ok(());
         }
-        let staging = self.trail.as_ref().map(|_| temp_beside(dst));
-        let output = staging.as_deref().unwrap_or(dst);
-        if let Some(t) = &mut self.trail {
-            t.writing(output);
-        }
+        let mut staging = self.trail.as_ref().map(|_| temp_beside(dst));
         let (progress, cancel) = (self.progress, self.cancel);
         let asks = progress.lock().unwrap().interactive;
         let mut last;
         // Если под этим именем за секунду до нас что-то появилось, это ошибка, а не повод затереть.
         loop {
+            let output = staging.as_deref().unwrap_or(dst);
+            if let Some(t) = &mut self.trail {
+                t.writing(output).map_err(|_| Stop::Journal)?;
+            }
             last = 0;
             let mut step = |done: u64| {
                 progress.lock().unwrap().done_bytes += done.saturating_sub(last);
+                #[cfg(test)]
+                if done > 0 && done < meta.len() && progress.lock().unwrap().exit_during_copy {
+                    std::process::exit(75);
+                }
                 last = last.max(done);
                 wait_if_paused(progress, cancel);
                 !cancel.load(Ordering::Relaxed)
@@ -978,7 +1094,21 @@ impl<'a> Copier<'a> {
             };
             #[cfg(not(test))]
             let planned = false;
-            let r = if planned { Err(io::ErrorKind::BrokenPipe.into()) } else { crate::platform::copy_big(src, output, &mut step) };
+            #[cfg(test)]
+            let injected = progress.lock().unwrap().inject_error.take();
+            #[cfg(not(test))]
+            let injected: Option<i32> = None;
+            let r = if let Some(code) = injected {
+                #[cfg(test)]
+                if staging.is_some() {
+                    fs::write(output, b"partial").unwrap();
+                }
+                Err(io::Error::from_raw_os_error(code))
+            } else if planned {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                crate::platform::copy_big(src, output, &mut step)
+            };
             let Err(e) = r else { break };
             // A partial path may have been reused. Leave any unverified remnants alone.
             progress.lock().unwrap().done_bytes -= last;
@@ -989,6 +1119,9 @@ impl<'a> Copier<'a> {
                 let need = crate::fs_model::format_size(meta.len());
                 let line = format!("На диске кончилось место: не поместился «{}» ({need})", src.display());
                 if ask(progress, cancel, Ask { lines: vec![line], full: true }) {
+                    if staging.is_some() {
+                        staging = Some(temp_beside(dst));
+                    }
                     continue;
                 }
                 return Err(if cancel.load(Ordering::Relaxed) { Stop::Cancelled } else { Stop::Full });
@@ -997,6 +1130,12 @@ impl<'a> Copier<'a> {
         }
         if let Some(tmp) = staging {
             if let Err(e) = crate::platform::rename_new(&tmp, dst) {
+                if offline(&e) || !self.dest.is_dir() {
+                    return Err(Stop::Offline);
+                }
+                if is_full(&e) {
+                    return Err(Stop::Full);
+                }
                 self.failed.push(format!(
                     "Не удалось сохранить «{}»: {}. Копия оставлена в «{}»",
                     dst.display(),
@@ -1109,6 +1248,55 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preview13_preflight() {
+        let t = tempfile::tempdir().unwrap();
+        let n = crate::platform::free_space(t.path()).unwrap();
+        assert!(n < u64::MAX);
+        assert!(check_space(t.path(), u64::MAX).unwrap_err().contains("Не хватает"));
+        assert!(check_space(t.path(), 0).is_ok());
+    }
+    #[test]
+    fn preview13_copy_disappears_before_cleanup() {
+        for replace in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let src = t.path().join("a");
+            let dst = t.path().join("b");
+            write(&src.join("1"), "one");
+            write(&src.join("2"), "two");
+            let p = prog();
+            let cancel = AtomicBool::new(false);
+            let mut copier = Copier::new(&p, &cancel, t.path(), TransferKind::Move, None);
+            assert!(copier.copy(&src, &dst).is_ok());
+            assert!(copier.failed.is_empty());
+            fs::rename(dst.join("1"), t.path().join("elsewhere")).unwrap();
+            if replace {
+                write(&dst.join("1"), "new");
+            }
+            assert!(!remove_copied(&copier.copied).is_empty());
+            assert_eq!(fs::read(src.join("1")).unwrap(), b"one");
+            assert_eq!(fs::read(src.join("2")).unwrap(), b"two");
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn preview13_locked_move() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("a");
+        let dst = t.path().join("d");
+        write(&src, "hold");
+        fs::create_dir(&dst).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&src).unwrap();
+        let r = report(std::slice::from_ref(&src), &dst, TransferKind::Move, Policy::KeepBoth);
+        assert!(r.done.is_empty() && !r.failed.is_empty() && !dst.join("a").exists());
+        drop(lock);
+        assert_eq!(fs::read(&src).unwrap(), b"hold");
+        let r = report(std::slice::from_ref(&src), &dst, TransferKind::Move, Policy::KeepBoth);
+        assert!(r.failed.is_empty() && !src.exists());
+        assert_eq!(fs::read(dst.join("a")).unwrap(), b"hold");
+    }
+
     use super::*;
 
     /// Скорость копирования множества мелких файлов с дневником и без: `cargo test --release -- --ignored --nocapture perf_`
