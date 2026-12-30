@@ -1405,53 +1405,6 @@ mod imp {
 
     // ---------- Kometa как проводник по умолчанию ----------
 
-    const CLASSES: &str = "Software\\Classes";
-    const VERB: &str = "Strizh";
-    /// «Этот компьютер / Главная» — его открывает Win+E и значок проводника.
-    const WIN_E_CLSID: &str = "CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
-
-    fn reg_set(sub: &str, name: Option<&str>, value: &str) -> Result<(), String> {
-        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
-        let key = wide(OsStr::new(&format!("{CLASSES}\\{sub}")));
-        let name_w = name.map(|n| wide(OsStr::new(n)));
-        let val = wide(OsStr::new(value));
-        let r = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-                REG_SZ,
-                val.as_ptr() as _,
-                (val.len() * 2) as u32,
-            )
-        };
-        if r == 0 { Ok(()) } else { Err(format!("Не удалось записать в реестр (код {r})")) }
-    }
-
-    fn reg_get(sub: &str, name: Option<&str>) -> Option<String> {
-        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-        let key = wide(OsStr::new(&format!("{CLASSES}\\{sub}")));
-        let name_w = name.map(|n| wide(OsStr::new(n)));
-        let mut buf = [0u16; 1024];
-        let mut len = (buf.len() * 2) as u32;
-        let r = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr() as _,
-                &mut len,
-            )
-        };
-        if r != 0 {
-            return None;
-        }
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        Some(String::from_utf16_lossy(&buf[..n]))
-    }
-
     /// Заготовки «Создать», которые зарегистрировали программы: расширение, название, содержимое.
     pub fn shell_new() -> Vec<(String, String, crate::create::Fill)> {
         use crate::create::Fill;
@@ -1564,66 +1517,18 @@ mod imp {
         if s.trim().is_empty() { format!("Файл {}", ext.to_uppercase()) } else { s }
     }
 
-    fn reg_delete_value(sub: &str, name: Option<&str>) {
-        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW};
-        let key = wide(OsStr::new(&format!("{CLASSES}\\{sub}")));
-        let name_w = name.map(|n| wide(OsStr::new(n)));
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr())) };
-    }
-
-    fn reg_delete_tree(sub: &str) {
-        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
-        let key = wide(OsStr::new(&format!("{CLASSES}\\{sub}")));
-        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
-    }
-
     fn notify_assoc_changed() {
         use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
         unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
     }
 
-    /// Можно ли этой копии программы обновлять запись о проводнике по умолчанию: запись указывает
-    /// на неё саму или на уже удалённый файл. Иначе портативная копия перехватила бы установленную.
-    pub fn owns_default_explorer() -> bool {
-        let Some(cmd) = reg_get(&format!("Directory\\shell\\{VERB}\\command"), None) else { return true };
-        let registered = PathBuf::from(cmd.split('"').nth(1).unwrap_or_default());
-        let same = std::env::current_exe().is_ok_and(|e| e.to_string_lossy().to_lowercase() == registered.to_string_lossy().to_lowercase());
-        same || !registered.is_file()
-    }
-
     pub fn is_default_explorer() -> bool {
-        reg_get("Directory\\shell", None).is_some_and(|v| v.eq_ignore_ascii_case(VERB))
+        crate::associations::active()
     }
-
-    /// Двойной щелчок по папке, диску и Win+E будут открывать Kometa. Только для текущего пользователя,
-    /// права администратора не нужны; выключение полностью возвращает проводник Windows.
     pub fn set_default_explorer(on: bool) -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let exe = exe.display().to_string();
-        if on {
-            // CompressedFolder — стандартный обработчик .zip («Сжатая ZIP-папка»).
-            for class in ["Directory", "Drive", "CompressedFolder"] {
-                let verb = format!("{class}\\shell\\{VERB}");
-                reg_set(&verb, None, "Открыть в Стриже")?;
-                reg_set(&verb, Some("Icon"), &format!("{exe},0"))?;
-                reg_set(&format!("{verb}\\command"), None, &format!("\"{exe}\" \"%1\""))?;
-                reg_set(&format!("{class}\\shell"), None, VERB)?;
-            }
-            let cmd = format!("{WIN_E_CLSID}\\shell\\opennewwindow\\command");
-            reg_set(&cmd, None, &format!("\"{exe}\""))?;
-            reg_set(&cmd, Some("DelegateExecute"), "")?;
-        } else {
-            for class in ["Directory", "Drive", "CompressedFolder"] {
-                let sh = format!("{class}\\shell");
-                if reg_get(&sh, None).is_some_and(|v| v.eq_ignore_ascii_case(VERB)) {
-                    reg_delete_value(&sh, None);
-                }
-            }
-            reg_delete_tree(WIN_E_CLSID);
-            reg_delete_tree(&format!("CompressedFolder\\shell\\{VERB}"));
-        }
+        let result = crate::associations::apply(on, false);
         notify_assoc_changed();
-        Ok(())
+        result
     }
 
     /// Пути вида «::{CLSID}» и «shell:…» (Корзина, Панель управления) открываем в проводнике Windows.
@@ -1912,9 +1817,6 @@ mod imp {
     }
     pub fn shell_image(_path: &Path, _size: u32, _icon_only: bool) -> Option<(usize, usize, Vec<u8>)> {
         None
-    }
-    pub fn owns_default_explorer() -> bool {
-        false
     }
     pub fn is_default_explorer() -> bool {
         std::env::var_os("KOMETA_FAKE_DEFAULT").is_some()

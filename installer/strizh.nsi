@@ -8,7 +8,7 @@ ManifestDPIAware true
 ; APP_NAME — для папок и реестра, APP_TITLE — для людей.
 !define APP_NAME "Strizh"
 !define APP_TITLE "Стриж"
-!define APP_DISPLAY "5.0.0 Preview 11"
+!define APP_DISPLAY "5.0.0 Preview 12"
 !define APP_VERSION "5.0.0"
 !define APP_PUBLISHER "Стриж"
 !define APP_EXE "Strizh.exe"
@@ -61,12 +61,6 @@ VIAddVersionKey /LANG=1049 "LegalCopyright" "MIT License"
 
 ; Закрываем запущенную копию, чтобы файл можно было заменить при обновлении.
 !macro CloseApp
-  ; Помощника просим закрыться по-хорошему: он вернёт видимость окнам, которые прячет.
-  System::Call 'user32::FindWindowExW(p -3, p 0, w "STATIC", w "StrizhWatchWindow") p .r0'
-  ${If} $0 <> 0
-    System::Call 'user32::PostMessageW(p r0, i 0x10, p 0, p 0)'
-    Sleep 400
-  ${EndIf}
   ; Не завершаем процессы по имени. Открытым окнам даём закончить работу.
   ${Do}
     System::Call 'user32::FindWindowExW(p -3, p 0, w "StrizhInbox", p 0) p .r0'
@@ -80,6 +74,14 @@ VIAddVersionKey /LANG=1049 "LegalCopyright" "MIT License"
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Стриж ещё открыт: возможно, он копирует файлы.$\r$\n$\r$\nДождитесь конца, закройте все его окна и нажмите «Повторить»." IDRETRY +2
     Quit
   ${Loop}
+  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Strizh Watch"
+  ${If} $1 == '"$INSTDIR\${APP_EXE}" --watch'
+    System::Call 'user32::FindWindowExW(p -3, p 0, w "STATIC", w "StrizhWatchWindow") p .r0'
+    ${If} $0 <> 0
+      System::Call 'user32::PostMessageW(p r0, i 0x10, p 0, p 0)'
+      Sleep 400
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 ; Архивы: Стриж появляется в списке «Открыть с помощью», программу по умолчанию не меняем.
@@ -141,15 +143,19 @@ Section "!${APP_TITLE} (обязательно)" SecMain
   WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
-  WriteRegStr HKCU "Software\Classes\${APP_NAME}.Archive" "" "Архив"
-  WriteRegStr HKCU "Software\Classes\${APP_NAME}.Archive\shell\open" "FriendlyAppName" "${APP_TITLE}"
-  WriteRegStr HKCU "Software\Classes\${APP_NAME}.Archive\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
-  !insertmacro EachArchive AddArchive
+  ReadRegStr $0 HKCU "Software\Classes\${APP_NAME}.Archive\shell\open\command" ""
+  ${If} $0 == ""
+  ${OrIf} $0 == '"$INSTDIR\${APP_EXE}" "%1"'
+    WriteRegStr HKCU "Software\Classes\${APP_NAME}.Archive" "" "Архив"
+    WriteRegStr HKCU "Software\Classes\${APP_NAME}.Archive\shell\open" "FriendlyAppName" "${APP_TITLE}"
+    WriteRegStr HKCU "Software\Classes\${APP_NAME}.Archive\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
+    !insertmacro EachArchive AddArchive
+  ${EndIf}
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   ; Помощник закрылся на время обновления — запускаем снова, если он был включён.
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Strizh Watch"
-  StrCmp $0 "" +2
+  StrCmp $0 '"$INSTDIR\${APP_EXE}" --watch' 0 +2
     Exec '"$INSTDIR\${APP_EXE}" --watch'
 
   ${If} $R7 != ""
@@ -167,17 +173,26 @@ SectionEnd
 
 Section "Пункт «Открыть в Стриже» в контекстном меню папок" SecContext
   ; Папка
+  ReadRegStr $0 HKCU "Software\Classes\Directory\shell\${APP_NAME}\command" ""
+  ${If} $0 == ""
   WriteRegStr HKCU "Software\Classes\Directory\shell\${APP_NAME}" "" "Открыть в Стриже"
   WriteRegStr HKCU "Software\Classes\Directory\shell\${APP_NAME}" "Icon" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKCU "Software\Classes\Directory\shell\${APP_NAME}\command" "" '"$INSTDIR\${APP_EXE}" "%V"'
+  ${EndIf}
   ; Пустое место внутри папки
+  ReadRegStr $0 HKCU "Software\Classes\Directory\Background\shell\${APP_NAME}\command" ""
+  ${If} $0 == ""
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\${APP_NAME}" "" "Открыть в Стриже"
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\${APP_NAME}" "Icon" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\${APP_NAME}\command" "" '"$INSTDIR\${APP_EXE}" "%V"'
+  ${EndIf}
   ; Диск
+  ReadRegStr $0 HKCU "Software\Classes\Drive\shell\${APP_NAME}\command" ""
+  ${If} $0 == ""
   WriteRegStr HKCU "Software\Classes\Drive\shell\${APP_NAME}" "" "Открыть в Стриже"
   WriteRegStr HKCU "Software\Classes\Drive\shell\${APP_NAME}" "Icon" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKCU "Software\Classes\Drive\shell\${APP_NAME}\command" "" '"$INSTDIR\${APP_EXE}" "%V"'
+  ${EndIf}
 SectionEnd
 
 ; Последний шаг обновления из самой программы: открываем её снова.
@@ -212,7 +227,19 @@ FunctionEnd
 
 Section "Uninstall"
   !insertmacro CloseApp
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Strizh Watch"
+  ClearErrors
+  ExecWait '"$INSTDIR\${APP_EXE}" --restore-shell-bindings' $0
+  ${If} ${Errors}
+  ${OrIf} $0 != 0
+    IfSilent +2
+    MessageBox MB_ICONSTOP "Не удалось восстановить привязки Windows. Стриж оставлен на диске."
+    SetErrorLevel 3
+    Quit
+  ${EndIf}
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Strizh Watch"
+  ${If} $0 == '"$INSTDIR\${APP_EXE}" --watch'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Strizh Watch"
+  ${EndIf}
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\LICENSE-UnRAR.txt"
@@ -221,25 +248,26 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${APP_TITLE}.lnk"
   Delete "$DESKTOP\${APP_TITLE}.lnk"
-  ; Если Стриж был проводником по умолчанию — возвращаем проводник Windows.
-  ReadRegStr $0 HKCU "Software\Classes\Directory\shell" ""
-  StrCmp $0 "${APP_NAME}" 0 +2
-    DeleteRegValue HKCU "Software\Classes\Directory\shell" ""
-  ReadRegStr $0 HKCU "Software\Classes\Drive\shell" ""
-  StrCmp $0 "${APP_NAME}" 0 +2
-    DeleteRegValue HKCU "Software\Classes\Drive\shell" ""
-  DeleteRegKey HKCU "Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}"
-  ReadRegStr $0 HKCU "Software\Classes\CompressedFolder\shell" ""
-  StrCmp $0 "${APP_NAME}" 0 +2
-    DeleteRegValue HKCU "Software\Classes\CompressedFolder\shell" ""
-  DeleteRegKey HKCU "Software\Classes\CompressedFolder\shell\${APP_NAME}"
-  DeleteRegKey HKCU "Software\Classes\Directory\shell\${APP_NAME}"
-  DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\${APP_NAME}"
-  DeleteRegKey HKCU "Software\Classes\Drive\shell\${APP_NAME}"
-  !insertmacro EachArchive DropArchive
-  DeleteRegKey HKCU "Software\Classes\${APP_NAME}.Archive"
+  ReadRegStr $0 HKCU "Software\Classes\${APP_NAME}.Archive\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\${APP_EXE}" "%1"'
+    !insertmacro EachArchive DropArchive
+    DeleteRegValue HKCU "Software\Classes\${APP_NAME}.Archive\shell\open\command" ""
+    DeleteRegKey /ifempty HKCU "Software\Classes\${APP_NAME}.Archive\shell\open\command"
+    ReadRegStr $0 HKCU "Software\Classes\${APP_NAME}.Archive\shell\open" "FriendlyAppName"
+    ${If} $0 == "${APP_TITLE}"
+      DeleteRegValue HKCU "Software\Classes\${APP_NAME}.Archive\shell\open" "FriendlyAppName"
+    ${EndIf}
+    DeleteRegKey /ifempty HKCU "Software\Classes\${APP_NAME}.Archive\shell\open"
+    DeleteRegKey /ifempty HKCU "Software\Classes\${APP_NAME}.Archive\shell"
+    ReadRegStr $0 HKCU "Software\Classes\${APP_NAME}.Archive" ""
+    ${If} $0 == "Архив"
+      DeleteRegValue HKCU "Software\Classes\${APP_NAME}.Archive" ""
+    ${EndIf}
+    DeleteRegKey /ifempty HKCU "Software\Classes\${APP_NAME}.Archive"
+  ${EndIf}
   DeleteRegKey HKCU "${UNINST_KEY}"
-  DeleteRegKey HKCU "Software\${APP_NAME}"
+  DeleteRegValue HKCU "Software\${APP_NAME}" "InstallDir"
+  DeleteRegKey /ifempty HKCU "Software\${APP_NAME}"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   ; Настройки пользователя (вкладки, закреплённые папки) оставляем — как принято у программ Windows.
 SectionEnd

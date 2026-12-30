@@ -1516,15 +1516,6 @@ impl App {
         if !cfg!(test) {
             std::thread::spawn(crate::watch::ensure);
         }
-        // Если Kometa — проводник по умолчанию, обновляем записи (путь к программе, новые типы вроде ZIP).
-        if !cfg!(test) && app.default_explorer && platform::owns_default_explorer() {
-            std::thread::spawn(|| {
-                if let Err(e) = platform::set_default_explorer(true) {
-                    crate::log::write(format!("обновление интеграции: {e}"));
-                }
-            });
-        }
-
         let mut start_tabs: Vec<PathBuf> = match start {
             Some(p) => vec![p],
             None if !fresh && std::mem::take(&mut app.settings.resume) => {
@@ -5066,7 +5057,7 @@ impl App {
                         if on {
                             "Теперь папки, диски и Win+E открываются в Стриже"
                         } else {
-                            "Проводник Windows снова используется по умолчанию"
+                            "Интеграция Стрижа отключена"
                         },
                         false,
                     );

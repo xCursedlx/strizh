@@ -25,7 +25,7 @@ pub(super) fn system_switches(app: &App, ui: &mut Ui, actions: &mut Vec<Action>)
         ui,
         &pal,
         "Проводник по умолчанию",
-        "Папки, диски и Win+E откроются в Стриже",
+        "Папки, диски, ZIP и Win+E. Прежние привязки сохраняются",
         |ui| {
             if toggle(ui, &pal, on) {
                 actions.push(Action::SetDefaultExplorer(!on));

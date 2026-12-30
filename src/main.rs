@@ -4,6 +4,8 @@
 mod anim;
 mod app;
 mod archive;
+#[cfg(windows)]
+mod associations;
 mod batch;
 mod cloud;
 mod crash;
@@ -143,6 +145,13 @@ pub const NEW_WINDOW: &str = "--new-window";
 
 fn main() {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if raw.len() == 1 && raw[0] == "--restore-shell-bindings" {
+        if associations::apply(false, true).is_err() {
+            std::process::exit(2)
+        }
+        return;
+    }
     if raw.first().is_some_and(|a| a == pdf::FLAG) {
         return pdf::child_main(&raw[1..]);
     }

@@ -363,7 +363,7 @@ mod imp {
         Some(format!("\"{}\" {FLAG}", std::env::current_exe().ok()?.display()))
     }
 
-    fn run_value() -> Option<String> {
+    fn run_value() -> Result<Option<String>, String> {
         let (k, n) = (wide(RUN), wide(NAME));
         let mut buf = [0u16; 2048];
         let mut len = std::mem::size_of_val(&buf) as u32;
@@ -372,11 +372,18 @@ mod imp {
             RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len)
         };
         let end = buf.iter().position(|c| *c == 0).unwrap_or(0);
-        (r == 0).then(|| String::from_utf16_lossy(&buf[..end]))
+        match r {
+            0 => Ok(Some(String::from_utf16_lossy(&buf[..end]))),
+            2 | 3 => Ok(None),
+            _ => Err(format!("Не удалось прочитать автозапуск ({r})")),
+        }
     }
 
+    fn owns_run(value: Option<&str>, cmd: &str) -> bool {
+        value.is_some_and(|v| v.to_lowercase() == cmd.to_lowercase())
+    }
     pub fn is_on() -> bool {
-        run_value().is_some()
+        command().is_some_and(|c| owns_run(run_value().ok().flatten().as_deref(), &c))
     }
 
     fn write_run(cmd: &str) -> Result<(), String> {
@@ -388,12 +395,22 @@ mod imp {
 
     /// Включает помощника (и его запуск вместе с Windows) или полностью убирает.
     pub fn set(on: bool) -> Result<(), String> {
+        let cmd = command().ok_or("Не найден путь к Стрижу")?;
+        if run_value()?.is_some_and(|v| v.to_lowercase() != cmd.to_lowercase()) {
+            return Err("Автозапуск принадлежит другой копии программы".into());
+        }
         if on {
-            write_run(&command().ok_or("Не найден путь к Стрижу")?)?;
+            write_run(&cmd)?;
             start();
         } else {
             let (k, n) = (wide(RUN), wide(NAME));
-            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr()) };
+            if !is_on() {
+                return Ok(());
+            }
+            let e = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr()) };
+            if e != 0 {
+                return Err(format!("Ошибка отключения автозапуска ({e})"));
+            }
             stop();
         }
         Ok(())
@@ -421,16 +438,8 @@ mod imp {
         }
     }
 
-    /// При запуске Kometa: включённый помощник должен работать, а запись — указывать на существующий файл.
     pub fn ensure() {
-        let Some(v) = run_value() else { return };
-        let exe = PathBuf::from(v.split('"').nth(1).unwrap_or_default());
-        if !exe.is_file()
-            && let Some(c) = command()
-        {
-            let _ = write_run(&c);
-        }
-        if window().is_null() {
+        if is_on() && window().is_null() {
             start();
         }
     }
@@ -877,12 +886,12 @@ mod imp {
         }
 
         #[test]
-        fn autostart_value_roundtrip() {
-            write_run("\"C:\\нет такого\\Strizh.exe\" --watch").unwrap();
-            assert!(is_on());
-            let (k, n) = (wide(RUN), wide(NAME));
-            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr()) };
-            assert!(!is_on());
+        fn autostart_ownership() {
+            // No writes to the actual Run key, even with a test-only name.
+            let expected = command().unwrap();
+            assert!(owns_run(Some(&expected), &expected));
+            assert!(!owns_run(Some(r#""C:\other\Strizh.exe" --watch"#), &expected));
+            assert!(!owns_run(None, &expected));
         }
     }
 }
