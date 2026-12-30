@@ -183,7 +183,7 @@ pub struct Entry {
     pub cloud: bool,
     /// Пометки Windows как есть: по ним видно состояние OneDrive.
     pub attrs: u32,
-    pub ext: String,
+    pub ext: smol_str::SmolStr,
     pub kind: FileKind,
     /// Прежнее место — у файлов в корзине.
     pub from: Option<PathBuf>,
@@ -201,9 +201,14 @@ impl Entry {
         // Для симлинков/junction смотрим, указывают ли они на каталог.
         let is_dir = if is_link { fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) } else { meta.is_dir() };
         let ext = if is_dir {
-            String::new()
+            smol_str::SmolStr::default()
         } else {
-            Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+            use smol_str::StrExt;
+            Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| if s.is_ascii() { s.to_ascii_lowercase_smolstr() } else { s.to_lowercase().into() })
+                .unwrap_or_default()
         };
         let kind = if is_dir { FileKind::Folder } else { FileKind::from_ext(&ext) };
         Entry {

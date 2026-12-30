@@ -438,8 +438,10 @@ impl Tab {
         let in_search = self.search.is_some();
         let mut counts = [0usize; Cat::LIST.len()];
         let now = chrono::Local::now();
+        let all = !self.want.narrows();
         for e in &self.entries {
-            if (show_hidden || !e.hidden) && (in_search || q.is_empty() || matches_query(&e.name_lc, &q)) && self.want.fits(e, now) {
+            if (show_hidden || !e.hidden) && (in_search || q.is_empty() || matches_query(&e.name_lc, &q)) && (all || self.want.fits(e, now))
+            {
                 counts[Cat::All as usize] += 1;
                 let c = Cat::of(e.kind);
                 if c != Cat::All {
@@ -1510,8 +1512,9 @@ impl App {
             settings_opened: Instant::now(),
         };
         crate::anim::set_reduced(!app.settings.animations || !platform::animations_enabled());
-        #[cfg(not(test))]
-        std::thread::spawn(crate::watch::ensure);
+        if !cfg!(test) {
+            std::thread::spawn(crate::watch::ensure);
+        }
         // Если Kometa — проводник по умолчанию, обновляем записи (путь к программе, новые типы вроде ZIP).
         if !cfg!(test) && app.default_explorer && platform::owns_default_explorer() {
             std::thread::spawn(|| {
@@ -1537,11 +1540,11 @@ impl App {
             start_tabs.push(PathBuf::new());
         }
         let active = if app.settings.tabs.len() == start_tabs.len() { app.settings.active_tab.min(start_tabs.len() - 1) } else { 0 };
-        app.refresh_drives(true);
         for p in start_tabs {
             app.open_tab(p);
         }
         app.active = active;
+        app.refresh_drives(true);
         std::thread::spawn(create::load_system);
         let first = app.tab().path.clone();
         app.folder_view(&first);
@@ -1929,6 +1932,9 @@ impl App {
         dirs.extend(self.settings.labels.iter().map(|l| l.path.clone()));
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Drives(platform::drives()));
+            wake();
+            dirs.sort_unstable();
+            dirs.dedup();
             let counts = dirs
                 .into_iter()
                 .map(|d| {
@@ -2045,13 +2051,15 @@ impl App {
 
     pub fn raise_when_ready(&mut self, ctx: &egui::Context) {
         let Some(n) = self.raise_in else { return };
-        if self.tab().loading_since.is_none() {
-            self.raise_in = n.checked_sub(1);
-            if n == 0 {
-                crate::inbox::raise();
-            }
+        if self.tab().loading_since.is_some() {
+            return;
         }
-        ctx.request_repaint();
+        self.raise_in = n.checked_sub(1);
+        if n == 0 {
+            crate::inbox::raise();
+        } else {
+            ctx.request_repaint();
+        }
     }
 
     /// Папка, которую попросили открыть извне: уже открытую вкладку показываем, иначе добавляем новую.
@@ -6178,7 +6186,7 @@ mod interface_tests {
 #[cfg(all(test, debug_assertions))]
 #[test]
 #[ignore = "requires a dedicated fixture with Data100000"]
-fn navigation_100_cycles() {
+fn navigation_500_cycles() {
     let root = PathBuf::from(std::env::var_os("STRIZH_NAV_FIXTURE").unwrap());
     assert!(root.is_absolute());
     let big = root.join("Data100000");
@@ -6187,7 +6195,7 @@ fn navigation_100_cycles() {
     if std::env::var_os("STRIZH_NAV_CHILD").is_none() {
         std::fs::write(profile.path().join("settings.json"), r#"{"welcomed":true,"instant":false,"update_check":false}"#).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "app::navigation_100_cycles", "--nocapture"])
+            .args(["--ignored", "--exact", "app::navigation_500_cycles", "--nocapture"])
             .env("STRIZH_TEST_PROFILE", profile.path())
             .env("STRIZH_NAV_CHILD", "1")
             .status()
@@ -6225,7 +6233,7 @@ fn navigation_100_cycles() {
     app.navigate(big.clone(), true);
     ready(&mut app, &big);
     let order = app.tab().view.clone();
-    for i in 1..=100 {
+    for i in 1..=500 {
         let t = Instant::now();
         app.go_back();
         let dispatch = t.elapsed().as_micros();
@@ -6244,4 +6252,62 @@ fn navigation_100_cycles() {
     app.go_back();
     ready(&mut app, &root);
     std::thread::sleep(std::time::Duration::from_secs(3));
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+#[ignore = "requires STRIZH_NAV_FIXTURE and a temporary profile"]
+fn frame_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    if std::env::var_os("STRIZH_FRAME_CHILD").is_none() {
+        std::fs::write(dir.path().join("settings.json"), r#"{"welcomed":true,"instant":false,"update_check":false}"#).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "app::frame_probe", "--nocapture"])
+            .env("STRIZH_TEST_PROFILE", dir.path())
+            .env("STRIZH_FRAME_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert!(std::env::var_os("STRIZH_TEST_PROFILE").is_some());
+    let root = PathBuf::from(std::env::var_os("STRIZH_NAV_FIXTURE").unwrap()).join("Data100");
+    assert!(root.is_dir());
+    let start = Instant::now();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(&cc, Some(root), true);
+    crate::anim::set_reduced(false);
+    while app.tab().loading_since.is_some() {
+        app.process_messages();
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(app.tab().entries.len(), 100);
+    let list = start.elapsed().as_micros();
+    let mut first = 0;
+    let mut times = vec![];
+    for frame in 0..61 {
+        let t = Instant::now();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1320., 840.))),
+            ..Default::default()
+        };
+        let mut result = ctx.run_ui(input, |ui| {
+            app.process_messages();
+            app.apply_theme(&ctx);
+            app.thumbs.get_mut().poll(&ctx);
+            app.draw(ui);
+        });
+        result.textures_delta.clear();
+        let primitives = ctx.tessellate(result.shapes, result.pixels_per_point);
+        assert!(!primitives.is_empty());
+        if frame == 0 {
+            first = start.elapsed().as_micros();
+        } else {
+            times.push(t.elapsed().as_micros());
+        }
+    }
+    times.sort_unstable();
+    println!("FRAME {} {} {} {} {}", list, first, times[29], times[56], times.iter().sum::<u128>());
 }

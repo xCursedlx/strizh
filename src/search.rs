@@ -220,7 +220,8 @@ fn bin_entries() -> Vec<Entry> {
                 String::new()
             } else {
                 i.original.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default()
-            };
+            }
+            .into();
             e.kind = if i.is_dir { crate::fs_model::FileKind::Folder } else { crate::fs_model::FileKind::from_ext(&e.ext) };
             (e.name_lc, e.name, e.path) = (name.to_lowercase(), name, i.file);
             (e.is_dir, e.size, e.modified) = (i.is_dir, if i.is_dir { 0 } else { i.size }, Some(i.at));

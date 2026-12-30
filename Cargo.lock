@@ -3980,6 +3980,7 @@ dependencies = [
  "serde_json",
  "sevenz-rust2",
  "sha2",
+ "smol_str 0.3.7",
  "tar",
  "tempfile",
  "tiny-skia",

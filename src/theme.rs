@@ -325,7 +325,8 @@ pub fn apply(ctx: &egui::Context, pal: &Palette) {
 /// оставляя встроенные шрифты egui как запасные.
 /// Каких букв из `t` нет в Segoe UI: 1 — китайские и японские, 2 — корейские, 4 — тайские, 8 — индийские.
 pub fn scripts_in(t: &str) -> u8 {
-    if t.is_ascii() {
+    // Every supported fallback range begins above U+07FF.
+    if !t.as_bytes().iter().any(|&b| b >= 0xe0) {
         return 0;
     }
     t.chars().fold(0, |a, c| {
@@ -431,6 +432,12 @@ pub fn valid_font(d: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fallback_ranges() {
+        assert_eq!(super::scripts_in("report Отчёт 123"), 0);
+        assert_eq!(super::scripts_in("日한กक"), 15);
+    }
+
     use super::*;
     use crate::look::{Accent, Look, presets};
 

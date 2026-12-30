@@ -610,7 +610,7 @@ pub fn list_matching(
                 cloud: false,
                 attrs: 0,
                 kind: if is_dir { FileKind::Folder } else { FileKind::from_ext(&ext) },
-                ext,
+                ext: ext.into(),
                 from: None,
                 name: first.clone(),
             }
@@ -618,7 +618,7 @@ pub fn list_matching(
         if is_dir && !e.is_dir {
             e.is_dir = true;
             e.kind = FileKind::Folder;
-            e.ext.clear();
+            e.ext = Default::default();
             e.size = 0;
         }
         if e.modified.is_none() {

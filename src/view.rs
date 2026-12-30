@@ -2409,7 +2409,7 @@ impl App {
             }
             if !is_dir && !e.ext.is_empty() && menu_item(ui, &pal, Some(glyph::CHECK), &format!("Выделить все .{}", e.ext), "", true)
             {
-                actions.push(Action::SelectSameType(e.ext.clone()));
+                actions.push(Action::SelectSameType(e.ext.to_string()));
             }
             menu_sep(ui, &pal);
             if menu_item(ui, &pal, Some(glyph::DELETE), "Удалить навсегда", "Shift+Del", !read_only) {
@@ -2682,9 +2682,11 @@ impl App {
             ui.set_height(t.layout.height);
             let p = ui.painter().clone();
             // Заголовки групп.
-            for (r, title, count) in &t.layout.headers {
-                if r.bottom() < viewport.top() || r.top() > viewport.bottom() {
-                    continue;
+            let headers = &t.layout.headers;
+            let first_header = headers.partition_point(|(r, _, _)| r.bottom() < viewport.top());
+            for (r, title, count) in &headers[first_header..] {
+                if r.top() > viewport.bottom() {
+                    break;
                 }
                 let r = r.translate(origin.to_vec2());
                 let g = p.text(pos2(r.left(), r.center().y + 2.0), Align2::LEFT_CENTER, title, semibold(13.0), pal.text);
@@ -2712,7 +2714,7 @@ impl App {
                 if edit == Some(vi) {
                     continue;
                 }
-                let k = anim::progress(shown_at, ((vi - first).min(14) as f32) * 18.0, 160.0);
+                let k = anim::progress(shown_at, ((vi - first).min(8) as f32) * 6.0, 110.0);
                 if k < 1.0 {
                     animating = true;
                 }
@@ -5098,7 +5100,7 @@ impl App {
         if let Some(pos) = pos {
             let n = d.paths.len();
             let first = d.paths.first().cloned().unwrap_or_default();
-            let fk = Entry::from_path(&first).map(|e| (e.kind, e.ext)).unwrap_or((FileKind::Other, String::new()));
+            let fk = Entry::from_path(&first).map(|e| (e.kind, e.ext)).unwrap_or((FileKind::Other, Default::default()));
             let verb = match &target {
                 Some(t) => {
                     if t.as_os_str() == crate::app::SHELF {

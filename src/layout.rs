@@ -102,7 +102,7 @@ pub fn build(entries: &[Entry], view: &[usize], p: Params, now: SystemTime) -> L
     let mut i = 0;
 
     // Карточки папок (только в таблице и когда папок немного).
-    let n_folders = view.iter().take_while(|&&k| entries[k].is_dir).count();
+    let n_folders = view.iter().take(MAX_FOLDER_CARDS + 1).take_while(|&&k| entries[k].is_dir).count();
     let cards = p.mode == ViewMode::Details
         && p.folder_cards
         && !p.mixed
@@ -266,7 +266,7 @@ mod tests {
             is_link: false,
             cloud: false,
             attrs: 0,
-            ext: String::new(),
+            ext: Default::default(),
             kind: if dir { FileKind::Folder } else { FileKind::Other },
         }
     }

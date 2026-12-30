@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
 
@@ -77,12 +77,13 @@ enum Slot {
 }
 
 struct Queue {
+    closed: std::sync::atomic::AtomicBool,
     jobs: Mutex<Vec<(Key, Src)>>,
     cv: Condvar,
 }
 
 pub struct Thumbs {
-    startup: Option<(Sender<Done>, Wake)>,
+    startup: Option<(SyncSender<Done>, Wake)>,
     check_budget: bool,
     map: HashMap<Key, Slot>,
     queue: Arc<Queue>,
@@ -96,12 +97,15 @@ pub struct Thumbs {
 const STUCK: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_SPARE: usize = 6;
 
-fn worker(q: Arc<Queue>, tx: Sender<Done>, wake: Wake, spare: usize) {
+fn worker(q: Arc<Queue>, tx: SyncSender<Done>, wake: Wake, spare: usize) {
     let run = move || {
         loop {
             let job = {
                 let mut jobs = q.jobs.lock().unwrap();
                 while jobs.is_empty() {
+                    if q.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     jobs = q.cv.wait(jobs).unwrap();
                 }
                 jobs.pop().unwrap()
@@ -162,10 +166,19 @@ const MAX_BYTES: usize = 96 << 20;
 /// Файлы больше этого размера не декодируем (огромные TIFF/PNG).
 pub const MAX_FILE: u64 = 60 << 20;
 
+impl Drop for Thumbs {
+    fn drop(&mut self) {
+        let mut jobs = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.clear();
+        self.queue.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.queue.cv.notify_all();
+    }
+}
+
 impl Thumbs {
     pub fn new(wake: Wake) -> Thumbs {
-        let queue = Arc::new(Queue { jobs: Mutex::new(Vec::new()), cv: Condvar::new() });
-        let (tx, done) = mpsc::channel();
+        let queue = Arc::new(Queue { closed: Default::default(), jobs: Mutex::new(Vec::new()), cv: Condvar::new() });
+        let (tx, done) = mpsc::sync_channel(12);
         Thumbs { startup: Some((tx, wake)), check_budget: false, map: HashMap::new(), queue, done, pages: HashMap::new() }
     }
 
@@ -201,6 +214,7 @@ impl Thumbs {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        let mut bytes = 0usize;
         while let Ok((key, img, pages)) = self.done.try_recv() {
             if let Some(n) = pages {
                 self.pages.insert(key.0.clone(), n);
@@ -211,13 +225,18 @@ impl Thumbs {
             }
             let slot = match img {
                 Some(img) => {
-                    let name = format!("thumb:{}:{}:{}", key.0.display(), key.1, key.2);
+                    bytes += img.pixels().len() * 4;
+                    let name = "thumb";
                     Slot::Ready(ctx.load_texture(name, img, TextureOptions::LINEAR), std::time::Instant::now(), std::time::Instant::now())
                 }
                 None => Slot::Failed,
             };
             self.map.insert(key, slot);
             self.check_budget = true;
+            if bytes >= 4 << 20 {
+                ctx.request_repaint();
+                break;
+            }
         }
         if self.check_budget {
             self.evict();
@@ -419,5 +438,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(th.len(), 1);
+        let queue = Arc::downgrade(&th.queue);
+        drop(th);
+        let at = std::time::Instant::now();
+        while queue.upgrade().is_some() {
+            assert!(at.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
