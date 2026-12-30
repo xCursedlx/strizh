@@ -96,6 +96,7 @@ pub fn ago(at: i64, now: i64) -> String {
 /// Что можно отменить.
 #[derive(Debug, Clone)]
 pub enum UndoOp {
+    Checked(Box<UndoOp>, Option<crate::safety::Snapshot>),
     Rename {
         from: PathBuf,
         to: PathBuf,
@@ -148,6 +149,7 @@ impl History {
         // Номер — от времени: у двух открытых окон они не совпадут.
         self.next_id = (chrono::Local::now().timestamp_micros() as u64).max(self.next_id + 1);
         let id = self.next_id;
+        let undo = undo.map(UndoOp::guard);
         self.items.insert(0, Activity { id, text: text.into(), at: now_secs(), kind, undo, tried: false });
         self.items.truncate(300);
         id
@@ -191,9 +193,29 @@ impl History {
 const UNDONE: &str = " · отменено";
 
 impl UndoOp {
+    fn snapshot(&self) -> Option<crate::safety::Snapshot> {
+        let paths = match self {
+            Self::Created(v) => v.clone(),
+            _ => self.pairs().into_iter().map(|(_, to)| to).collect(),
+        };
+        crate::safety::capture(paths, matches!(self, Self::Created(_)))
+    }
+
+    pub fn guard(self) -> Self {
+        match self {
+            Self::Trashed(..) | Self::Checked(..) => self,
+            Self::Many(v) => Self::Many(v.into_iter().map(Self::guard).collect()),
+            op => {
+                let before = op.snapshot();
+                Self::Checked(Box::new(op), before)
+            }
+        }
+    }
+
     /// Что откуда и куда переехало.
     pub fn pairs(&self) -> Vec<(PathBuf, PathBuf)> {
         match self {
+            UndoOp::Checked(op, _) => op.pairs(),
             UndoOp::Rename { from, to } => vec![(from.clone(), to.clone())],
             UndoOp::Renamed(v) | UndoOp::Moved(v) => v.clone(),
             UndoOp::Many(v) => v.iter().flat_map(UndoOp::pairs).collect(),
@@ -206,6 +228,7 @@ impl UndoOp {
 pub fn inverse(op: &UndoOp) -> UndoOp {
     let swap = |v: &[(PathBuf, PathBuf)]| v.iter().map(|(a, b)| (b.clone(), a.clone())).collect::<Vec<_>>();
     match op {
+        UndoOp::Checked(op, _) => inverse(op),
         UndoOp::Rename { from, to } => UndoOp::Rename { from: to.clone(), to: from.clone() },
         UndoOp::Renamed(v) => UndoOp::Renamed(swap(v)),
         UndoOp::Moved(v) => UndoOp::Moved(swap(v)),
@@ -218,8 +241,34 @@ pub fn inverse(op: &UndoOp) -> UndoOp {
 
 /// Выполняет отмену. Возвращает текст для уведомления и то, что отменить не удалось.
 pub fn undo(op: UndoOp) -> (Result<String, String>, Option<UndoOp>) {
+    match op {
+        UndoOp::Checked(inner, before) => {
+            if before.is_none() || inner.snapshot() != before {
+                return (
+                    Err("Отмена остановлена: объект изменился, заменён или недоступен. Проверьте путь и содержимое.".into()),
+                    Some(UndoOp::Checked(inner, before)),
+                );
+            }
+            let (result, left) = execute(*inner);
+            let retry = left.map(|op| {
+                let mut expected = before.unwrap();
+                if let UndoOp::Moved(v) = &op {
+                    expected.retain(|p, _| v.iter().any(|(_, to)| to == p));
+                }
+                UndoOp::Checked(Box::new(op), Some(expected))
+            });
+            (result, retry)
+        }
+        UndoOp::Rename { .. } | UndoOp::Created(_) | UndoOp::Renamed(_) | UndoOp::Moved(_) => {
+            (Err("Нет снимка для безопасной отмены".into()), Some(op))
+        }
+        _ => execute(op),
+    }
+}
+fn execute(op: UndoOp) -> (Result<String, String>, Option<UndoOp>) {
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     match op {
+        UndoOp::Checked(..) => undo(op),
         UndoOp::Rename { from, to } => {
             let only_case = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
             let r = if from.exists() && !only_case {
@@ -280,6 +329,9 @@ pub fn undo(op: UndoOp) -> (Result<String, String>, Option<UndoOp>) {
             (Err(format!("{head}: {}", ops::brief(&why))), Some(UndoOp::Moved(left)))
         }
         UndoOp::Created(paths) => {
+            if paths.iter().any(|p| !crate::platform::has_bin(p)) {
+                return (Err("Безопасная отмена невозможна: Корзина недоступна".into()), Some(UndoOp::Created(paths)));
+            }
             let existing: Vec<PathBuf> = paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
             match ops::move_to_trash(&existing) {
                 Ok(()) => (Ok("Отменено: созданное перемещено в корзину".into()), None),
@@ -314,6 +366,48 @@ pub fn undo(op: UndoOp) -> (Result<String, String>, Option<UndoOp>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preview11_redo_and_batch() {
+        let t = tempfile::tempdir().unwrap();
+        let path = |n: &str| t.path().join(n);
+        std::fs::write(path("b"), "first").unwrap();
+        let op = UndoOp::Rename { from: path("a"), to: path("b") }.guard();
+        let back = inverse(&op);
+        undo(op).0.unwrap();
+        let back = back.guard();
+        std::fs::write(path("d"), "second").unwrap();
+        let batch = UndoOp::Renamed(vec![(path("z"), path("a")), (path("c"), path("d"))]).guard();
+        std::fs::rename(path("a"), path("saved")).unwrap();
+        std::fs::write(path("a"), "other").unwrap();
+        assert!(undo(back).0.is_err() && undo(batch).0.is_err());
+        assert!(path("d").exists() && !path("b").exists() && !path("c").exists());
+        assert_eq!(std::fs::read(path("a")).unwrap(), b"other");
+    }
+    #[test]
+    fn preview11_folder_changed() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("folder");
+        std::fs::create_dir(&p).unwrap();
+        let op = UndoOp::Created(vec![p.clone()]).guard();
+        std::fs::write(p.join("new"), "mine").unwrap();
+        assert!(undo(op).0.is_err());
+        assert!(p.join("new").exists());
+    }
+    #[test]
+    fn rc_audit_undo_reused_path() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("A");
+        let b = t.path().join("B");
+        std::fs::write(&a, "original").unwrap();
+        std::fs::rename(&a, &b).unwrap();
+        let mut h = History::default();
+        let id = h.push(ActKind::Rename, "test", Some(UndoOp::Rename { from: a.clone(), to: b.clone() }));
+        std::fs::rename(&b, t.path().join("elsewhere")).unwrap();
+        std::fs::write(&b, "different").unwrap();
+        assert!(undo(h.take_undo(id).unwrap()).0.is_err());
+        assert!(b.exists() && !a.exists());
+    }
+
     use super::*;
 
     #[test]
@@ -359,19 +453,19 @@ mod tests {
         fs::write(&a, "x").unwrap();
         let b = t.path().join("b.txt");
         fs::rename(&a, &b).unwrap();
-        undo(UndoOp::Rename { from: a.clone(), to: b.clone() }).0.unwrap();
+        undo(UndoOp::Rename { from: a.clone(), to: b.clone() }.guard()).0.unwrap();
         assert!(a.exists() && !b.exists());
 
         let d = t.path().join("d");
         fs::create_dir(&d).unwrap();
         let moved = d.join("a.txt");
         fs::rename(&a, &moved).unwrap();
-        undo(UndoOp::Moved(vec![(a.clone(), moved.clone())])).0.unwrap();
+        undo(UndoOp::Moved(vec![(a.clone(), moved.clone())]).guard()).0.unwrap();
         assert!(a.exists() && !moved.exists());
 
         // Нельзя вернуть имя, если оно занято.
         fs::write(&b, "y").unwrap();
-        let (r, left) = undo(UndoOp::Rename { from: b.clone(), to: a.clone() });
+        let (r, left) = undo(UndoOp::Rename { from: b.clone(), to: a.clone() }.guard());
         assert!(r.is_err() && left.is_some(), "неудачную отмену можно повторить");
     }
 
@@ -384,7 +478,7 @@ mod tests {
             fs::write(p("d").join(n), "перенесён").unwrap();
         }
         fs::write(p("a"), "уже есть").unwrap();
-        let (r, left) = undo(UndoOp::Moved(vec![(p("a"), p("d/a")), (p("b"), p("d/b"))]));
+        let (r, left) = undo(UndoOp::Moved(vec![(p("a"), p("d/a")), (p("b"), p("d/b"))]).guard());
         assert!(r.unwrap_err().contains("1 из 2"));
         assert!(p("b").exists() && p("d/a").exists());
         assert_eq!(fs::read_to_string(p("a")).unwrap(), "уже есть");
@@ -419,11 +513,11 @@ mod tests {
         for (op, undone, redone) in ops {
             let back = inverse(&op);
             let again = inverse(&back);
-            assert!(undo(op).0.is_ok());
+            assert!(undo(op.guard()).0.is_ok());
             assert_eq!(read(undone.0), undone.1);
-            assert!(undo(back).0.is_ok());
+            assert!(undo(back.guard()).0.is_ok());
             assert_eq!(read(redone.0), redone.1);
-            assert!(undo(again).0.is_ok(), "и снова отмена");
+            assert!(undo(again.guard()).0.is_ok(), "и снова отмена");
             assert_eq!(read(undone.0), undone.1);
             if undone.1 == "новый" {
                 fs::rename(p("a"), p("d/a")).unwrap();

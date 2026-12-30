@@ -465,19 +465,21 @@ impl App {
                     );
                     ui.add(egui::Label::new(RichText::new(t).color(pal.text_dim)).wrap());
                     ui.add_space(14.0);
-                    let forget = if copy {
-                        "Готовое останется, недописанный файл уберём"
-                    } else {
-                        "Исходные файлы останутся на месте, недописанный уберём"
-                    };
+                    let forget = "Удалить только журнал. Файлы, включая временные, останутся на месте";
+                    if let Some(p) = &l.last {
+                        ui.label(format!("Последний путь записи: {}", p.display()));
+                    }
                     for (g, title, hint, go) in [
-                        (glyph::CHECK, "Продолжить", "Готовые файлы заново не копируются", true),
-                        (glyph::CLOSE, "Не нужно", forget, false),
+                        (glyph::CHECK, "Продолжить", "Сравним содержимое. Конфликты и незавершённые замены пропустим", true),
+                        (glyph::CLOSE, "Забыть операцию", forget, false),
                     ] {
                         if choice(ui, &pal, g, title, hint, go) {
                             actions.push(Action::ResumeCopy(go));
                         }
                         ui.add_space(6.0);
+                    }
+                    if ui.button("Закрыть без изменений").clicked() {
+                        actions.push(Action::DialogClose);
                     }
                 })
             }

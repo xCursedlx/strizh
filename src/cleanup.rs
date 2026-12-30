@@ -9,12 +9,63 @@ use std::{
 pub mod center;
 pub mod insights;
 
+pub type Selection = Vec<(PathBuf, crate::safety::Stamp)>;
+#[derive(Clone, Debug)]
+pub enum Plan {
+    Files(Selection),
+    Duplicates(Vec<(crate::dupes::Copy, crate::dupes::Copy)>),
+}
+impl Plan {
+    pub fn validate(&self) -> Result<Vec<PathBuf>, String> {
+        let mut paths = Vec::new();
+        let changed = |p: &Path| format!("Проверка остановлена: «{}» изменён или недоступен. Повторите сканирование.", p.display());
+        match self {
+            Self::Files(rows) => {
+                for (p, s) in rows {
+                    if !fresh(p, s) {
+                        return Err(changed(p));
+                    }
+                    paths.push(p.clone());
+                }
+            }
+            Self::Duplicates(pairs) => {
+                if pairs.is_empty() {
+                    return Err("Нет подтверждённых копий".into());
+                }
+                for (remove, keep) in pairs {
+                    if !remove.fresh() || !keep.fresh() || !crate::safety::equal(&remove.path, &keep.path, &Default::default()) {
+                        return Err(format!(
+                            "Дубликаты изменились. Проверьте «{}» и «{}». Ничего не удалено",
+                            remove.path.display(),
+                            keep.path.display()
+                        ));
+                    }
+                    paths.push(remove.path.clone());
+                }
+                let targets: std::collections::HashSet<_> = pairs.iter().map(|(r, _)| r.stamp.id).collect();
+                for (remove, keep) in pairs {
+                    if targets.contains(&keep.stamp.id) || !remove.fresh() || !keep.fresh() {
+                        return Err(changed(&remove.path));
+                    }
+                }
+            }
+        }
+        if paths.is_empty() || paths.iter().any(|p| !crate::platform::has_bin(p)) {
+            return Err("Нет выбора или Корзина недоступна".into());
+        }
+        Ok(paths)
+    }
+}
+fn fresh(p: &Path, s: &crate::safety::Stamp) -> bool {
+    p.parent().is_some_and(eligible_dir) && snapshot(p) == Some((s.size, s.modified)) && crate::safety::stamp(p).as_ref() == Some(s)
+}
 pub enum Outcome {
     Back,
     Stay,
-    Trash(Vec<PathBuf>),
+    Trash(Selection),
 }
 struct Item {
+    stamp: crate::safety::Stamp,
     path: PathBuf,
     size: u64,
     modified: SystemTime,
@@ -44,10 +95,25 @@ struct Summary {
     note: Option<Note>,
 }
 
-fn library(dir: &Path) -> bool {
+pub(crate) fn library(dir: &Path) -> bool {
     let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    matches!(name(dir).as_str(), "games" | "игры" | "xboxgames" | "epic games" | "gog games")
-        || (name(dir) == "common" && dir.parent().is_some_and(|p| name(p) == "steamapps"))
+    matches!(
+        name(dir).as_str(),
+        "games"
+            | "игры"
+            | "xboxgames"
+            | "epic games"
+            | "gog games"
+            | "steamlibrary"
+            | "steamapps"
+            | "riot games"
+            | "ubisoft game launcher"
+            | "ea games"
+            | "battlenet"
+            | "battle.net"
+            | "rockstar games"
+            | "windowsapps"
+    ) || (name(dir) == "common" && dir.parent().is_some_and(|p| name(p) == "steamapps"))
 }
 
 fn summarize(dir: &Path, cur: &Node, list: &mut Vec<Summary>) {
@@ -81,7 +147,7 @@ fn summarize(dir: &Path, cur: &Node, list: &mut Vec<Summary>) {
     }
 }
 
-type Ranked = std::cmp::Reverse<(u64, PathBuf, SystemTime)>;
+type Ranked = std::cmp::Reverse<(u64, PathBuf, SystemTime, crate::safety::Stamp)>;
 #[derive(Default)]
 pub struct Candidates(std::sync::Mutex<std::collections::BinaryHeap<Ranked>>);
 impl Candidates {
@@ -115,8 +181,12 @@ impl Candidates {
         {
             return;
         }
+        let Some(stamp) = crate::safety::stamp(&e.path) else { return };
+        if stamp.size != e.size || stamp.modified != modified {
+            return;
+        }
         let mut heap = self.0.lock().unwrap();
-        heap.push(std::cmp::Reverse((e.size, e.path.clone(), modified)));
+        heap.push(std::cmp::Reverse((e.size, e.path.clone(), modified, stamp)));
         if heap.len() > 4096 {
             heap.pop();
         }
@@ -211,8 +281,11 @@ impl Review {
                 }
                 if let Some((size, modified)) = snapshot(&path)
                     && size == n.size
+                    && let Some(stamp) = crate::safety::stamp(&path)
+                    && stamp.size == size
+                    && stamp.modified == modified
                 {
-                    items.push(Item { path, size, modified, ext, checked: false, note: None });
+                    items.push(Item { stamp, path, size, modified, ext, checked: false, note: None });
                 }
             }
         }
@@ -251,17 +324,17 @@ impl Review {
         let mut review = Self::new(dir, &Node::default());
         review.deep = true;
         let mut entries: Vec<_> =
-            index.0.lock().unwrap().iter().filter(|std::cmp::Reverse((_, path, _))| path.starts_with(dir)).cloned().collect();
+            index.0.lock().unwrap().iter().filter(|std::cmp::Reverse((_, path, _, _))| path.starts_with(dir)).cloned().collect();
         entries.sort();
-        for std::cmp::Reverse((size, path, modified)) in entries {
+        for std::cmp::Reverse((size, path, modified, stamp)) in entries {
             if review.items.len() == 60 {
                 break;
             }
-            if !path.parent().is_some_and(eligible_dir) || snapshot(&path) != Some((size, modified)) {
+            if !fresh(&path, &stamp) {
                 continue;
             }
             let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-            review.items.push(Item { path, size, modified, ext, checked: false, note: None });
+            review.items.push(Item { stamp, path, size, modified, ext, checked: false, note: None });
         }
         review
     }
@@ -397,15 +470,25 @@ impl Review {
         self.input.clear();
         Ok(())
     }
-    fn selected(&self) -> Option<Vec<PathBuf>> {
+    fn selected(&self) -> Option<Selection> {
         let mut paths = Vec::new();
         for i in self.items.iter().filter(|i| i.checked) {
-            if !eligible_dir(i.path.parent()?) || snapshot(&i.path) != Some((i.size, i.modified)) {
+            if !fresh(&i.path, &i.stamp) {
                 return None;
             }
-            paths.push(i.path.clone());
+            paths.push((i.path.clone(), i.stamp.clone()));
         }
         (!paths.is_empty()).then_some(paths)
+    }
+    fn clear_stale(&mut self) -> Option<PathBuf> {
+        let mut first = None;
+        for i in self.items.iter_mut().filter(|i| i.checked) {
+            if !fresh(&i.path, &i.stamp) {
+                first.get_or_insert_with(|| i.path.clone());
+                i.checked = false;
+            }
+        }
+        first
     }
     pub fn show(&mut self, ui: &mut Ui, h: f32) -> Outcome {
         if ui
@@ -619,7 +702,10 @@ impl Review {
                     if let Some(paths) = self.selected() {
                         out = Outcome::Trash(paths);
                     } else {
-                        self.message = "Файл изменился или недоступен. Повторите сканирование.".into();
+                        self.message = self
+                            .clear_stale()
+                            .map(|p| format!("«{}» изменён или недоступен. Повторите сканирование.", p.display()))
+                            .unwrap_or_else(|| "Проверьте выбор".into());
                         self.confirm = false;
                     }
                 }
@@ -634,6 +720,21 @@ impl Review {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rc_audit_stale_selection() {
+        let (_d, mut r) = sample();
+        r.items[0].checked = true;
+        let item = &r.items[0];
+        let p = item.path.clone();
+        let time = item.modified;
+        fs::rename(&p, p.with_extension("other")).unwrap();
+        fs::write(&p, vec![42u8; item.size as usize]).unwrap();
+        fs::File::options().write(true).open(&p).unwrap().set_modified(time).unwrap();
+        assert!(r.selected().is_none());
+        assert_eq!(r.clear_stale(), Some(p));
+        assert!(!r.items[0].checked);
+    }
+
     use super::*;
     use std::fs;
     fn sample() -> (tempfile::TempDir, Review) {
@@ -683,7 +784,7 @@ mod tests {
         r.import().unwrap();
         assert!(r.selected().is_none() && r.items[0].note.is_some());
         r.items[0].checked = true;
-        assert_eq!(r.selected().unwrap(), vec![r.items[0].path.clone()]);
+        assert_eq!(r.selected().unwrap()[0].0, r.items[0].path);
         fs::write(&r.items[0].path, b"changed").unwrap();
         assert!(r.selected().is_none());
     }

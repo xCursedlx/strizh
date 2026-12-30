@@ -66,6 +66,7 @@ pub enum Msg {
     },
     /// Удаление закончено.
     Deleted {
+        reviewed: bool,
         /// Стёрто мимо корзины, хотя просили в неё.
         lost: Vec<PathBuf>,
         paths: Vec<PathBuf>,

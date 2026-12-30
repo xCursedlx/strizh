@@ -8,6 +8,7 @@ ManifestDPIAware true
 ; APP_NAME — для папок и реестра, APP_TITLE — для людей.
 !define APP_NAME "Strizh"
 !define APP_TITLE "Стриж"
+!define APP_DISPLAY "5.0.0 Preview 11"
 !define APP_VERSION "5.0.0"
 !define APP_PUBLISHER "Стриж"
 !define APP_EXE "Strizh.exe"
@@ -18,13 +19,13 @@ OutFile "..\dist\Strizh-Setup-${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "Software\${APP_NAME}" "InstallDir"
 RequestExecutionLevel user
-BrandingText "${APP_TITLE} ${APP_VERSION}"
+BrandingText "${APP_TITLE} ${APP_DISPLAY}"
 
 VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey /LANG=1049 "ProductName" "${APP_TITLE}"
 VIAddVersionKey /LANG=1049 "FileDescription" "Установщик программы ${APP_TITLE}"
-VIAddVersionKey /LANG=1049 "FileVersion" "${APP_VERSION}"
-VIAddVersionKey /LANG=1049 "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey /LANG=1049 "FileVersion" "${APP_DISPLAY}"
+VIAddVersionKey /LANG=1049 "ProductVersion" "${APP_DISPLAY}"
 VIAddVersionKey /LANG=1049 "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=1049 "LegalCopyright" "MIT License"
 
@@ -42,7 +43,7 @@ VIAddVersionKey /LANG=1049 "LegalCopyright" "MIT License"
 !define MUI_ABORTWARNING
 
 !define MUI_WELCOMEPAGE_TITLE "Установка программы ${APP_TITLE}"
-!define MUI_WELCOMEPAGE_TEXT "Мастер установит ${APP_TITLE} ${APP_VERSION} — быстрый проводник для Windows 11.$\r$\n$\r$\nУстановка выполняется только для вашей учётной записи и не требует прав администратора.$\r$\n$\r$\nНажмите «Далее», чтобы продолжить."
+!define MUI_WELCOMEPAGE_TEXT "Мастер установит ${APP_TITLE} ${APP_DISPLAY} — быстрый проводник для Windows 11.$\r$\n$\r$\nУстановка выполняется только для вашей учётной записи и не требует прав администратора.$\r$\n$\r$\nНажмите «Далее», чтобы продолжить."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Запустить ${APP_TITLE}"
 !define MUI_COMPONENTSPAGE_SMALLDESC
@@ -66,25 +67,9 @@ VIAddVersionKey /LANG=1049 "LegalCopyright" "MIT License"
     System::Call 'user32::PostMessageW(p r0, i 0x10, p 0, p 0)'
     Sleep 400
   ${EndIf}
-  ; Окна просим закрыться, а не обрываем: если идёт копирование, Стриж спросит, что делать.
-  ; У каждого открытого окна есть невидимый ящик StrizhInbox, по нему и смотрим, закрылось ли.
+  ; Не завершаем процессы по имени. Открытым окнам даём закончить работу.
   ${Do}
-    StrCpy $1 0
-    ${Do}
-      System::Call 'user32::FindWindowExW(p -3, p 0, w "StrizhInbox", p 0) p .r0'
-      ${If} $0 = 0
-        ${ExitDo}
-      ${EndIf}
-      ${If} $1 = 0
-        nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "${APP_EXE}"'
-        Pop $2
-      ${EndIf}
-      IntOp $1 $1 + 1
-      ${If} $1 > 16
-        ${ExitDo}
-      ${EndIf}
-      Sleep 300
-    ${Loop}
+    System::Call 'user32::FindWindowExW(p -3, p 0, w "StrizhInbox", p 0) p .r0'
     ${If} $0 = 0
       ${ExitDo}
     ${EndIf}
@@ -95,11 +80,6 @@ VIAddVersionKey /LANG=1049 "LegalCopyright" "MIT License"
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Стриж ещё открыт: возможно, он копирует файлы.$\r$\n$\r$\nДождитесь конца, закройте все его окна и нажмите «Повторить»." IDRETRY +2
     Quit
   ${Loop}
-  ; Остались только служебные процессы без окон: файлов они не меняют.
-  Sleep 300
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "${APP_EXE}" /F'
-  Pop $0
-  Sleep 300
 !macroend
 
 ; Архивы: Стриж появляется в списке «Открыть с помощью», программу по умолчанию не меняем.
@@ -153,7 +133,7 @@ Section "!${APP_TITLE} (обязательно)" SecMain
 
   WriteRegStr HKCU "Software\${APP_NAME}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_TITLE}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_DISPLAY}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE},0"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"

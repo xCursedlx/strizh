@@ -747,6 +747,7 @@ pub struct CmdPalette {
 
 #[derive(Debug, Clone)]
 pub enum Action {
+    Reviewed(crate::cleanup::Plan),
     Navigate(PathBuf),
     NavigateUp,
     Back,
@@ -2255,7 +2256,7 @@ impl App {
                         self.open_later(DialogKind::Conflict { sources, dest, kind, from_cut, conflicts });
                     }
                 }
-                Msg::Deleted { paths, forever, lost, result, at } => {
+                Msg::Deleted { paths, forever, lost, result, at, reviewed } => {
                     // Если удалилось не всё, в ленту и в отмену попадает только удалённое.
                     let asked = paths.clone();
                     let gone: Vec<PathBuf> = paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_err()).collect();
@@ -2283,7 +2284,7 @@ impl App {
                     }
                     if let Err(e) = result {
                         let left: Vec<PathBuf> = asked.into_iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
-                        if ops::is_denied(&e) && !left.is_empty() {
+                        if !reviewed && ops::is_denied(&e) && !left.is_empty() {
                             self.ask_admin(crate::elevate::Task::Delete { paths: left, forever });
                         } else {
                             self.toast(e, true);
@@ -2625,8 +2626,14 @@ impl App {
             if !r.replaced.is_empty() {
                 undo = UndoOp::Many(vec![undo, UndoOp::Trashed(r.replaced, r.at)]);
             }
-            let id = self.settings.history.push(kind, text.clone(), Some(undo));
-            self.toast_undo(text, id);
+            if r.resumed {
+                text.push_str(" · после восстановления, без автоматической отмены");
+                self.settings.history.push(kind, text.clone(), None);
+                self.toast(text, false);
+            } else {
+                let id = self.settings.history.push(kind, text.clone(), Some(undo));
+                self.toast_undo(text, id);
+            }
         } else if r.cancelled {
             self.toast(if copy { "Копирование отменено" } else { "Перемещение отменено" }, false);
         }
@@ -3348,7 +3355,7 @@ impl App {
             let result = if forever { ops::delete_permanently(&paths) } else { ops::move_to_trash(&paths) };
             // Слишком большое Windows после вопроса стирает мимо корзины. Узнаём, что туда попало на самом деле.
             let lost = if forever { Vec::new() } else { platform::not_in_bin(&paths, from) };
-            let _ = tx.send(Msg::Deleted { paths, forever, lost, result, at: SystemTime::now() });
+            let _ = tx.send(Msg::Deleted { reviewed: false, paths, forever, lost, result, at: SystemTime::now() });
             drop(busy);
             wake();
         });
@@ -3371,7 +3378,7 @@ impl App {
             let back = history::inverse(&op);
             let (result, left) = history::undo(op);
             // Повторить можно только то, что отменилось целиком.
-            let back = left.is_none().then_some(back);
+            let back = left.is_none().then(|| back.guard());
             let _ = tx.send(Msg::Undone { id, result, left, back, redo });
             drop(busy);
             wake();
@@ -3418,12 +3425,20 @@ impl App {
         match task {
             Task::Transfer { .. } => {
                 let at = SystemTime::now();
-                let r = ops::Report { done: a.done, failed: a.failed, replaced: a.replaced, at, cancelled: false, denied: Vec::new() };
+                let r = ops::Report {
+                    resumed: false,
+                    done: a.done,
+                    failed: a.failed,
+                    replaced: a.replaced,
+                    at,
+                    cancelled: false,
+                    denied: Vec::new(),
+                };
                 self.transferred(j, r);
             }
             Task::Delete { paths, forever } => {
                 let result = if a.failed.is_empty() { Ok(()) } else { Err(ops::brief(&a.failed)) };
-                let _ = self.tx.send(Msg::Deleted { paths, forever, lost: Vec::new(), at: SystemTime::now(), result });
+                let _ = self.tx.send(Msg::Deleted { reviewed: false, paths, forever, lost: Vec::new(), at: SystemTime::now(), result });
             }
             Task::Rename { path, name } => {
                 if let Some((from, to)) = a.done.into_iter().next() {
@@ -3822,6 +3837,25 @@ impl App {
                 let text = p.iter().map(|x| format!("\"{}\"", x.display())).collect::<Vec<_>>().join("\r\n");
                 ctx.copy_text(text);
                 self.toast("Путь скопирован", false);
+            }
+            Action::Reviewed(plan) => {
+                let (tx, wake, busy) = (self.tx.clone(), self.wake.clone(), self.busy());
+                self.toast("Сверяю файлы перед отправкой в Корзину", false);
+                std::thread::spawn(move || {
+                    match plan.validate() {
+                        Err(text) => {
+                            let _ = tx.send(Msg::Note { text, is_error: true });
+                        }
+                        Ok(paths) => {
+                            let from = SystemTime::now();
+                            let result = ops::move_to_trash(&paths);
+                            let lost = platform::not_in_bin(&paths, from);
+                            let _ = tx.send(Msg::Deleted { paths, forever: false, lost, result, at: SystemTime::now(), reviewed: true });
+                        }
+                    }
+                    drop(busy);
+                    wake();
+                });
             }
             Action::Delete { paths, permanent } => {
                 if paths.is_empty() {
@@ -5063,14 +5097,6 @@ impl App {
             Action::UndoId(id) => {
                 if let Some(op) = self.settings.history.take_undo(id) {
                     self.toasts.retain(|t| t.undo_id != Some(id));
-                    // Убрать созданное в корзину на флешке нельзя — спрашиваем, стирать ли.
-                    if let UndoOp::Created(paths) = &op
-                        && paths.iter().any(|p| !platform::has_bin(p) && std::fs::symlink_metadata(p).is_ok())
-                    {
-                        self.confirm_delete = Some(Confirm { paths: paths.clone(), no_bin: true, in_bin: None });
-                        self.settings.history.put_back(id, op);
-                        return;
-                    }
                     self.run_undo(id, op, false);
                 }
             }

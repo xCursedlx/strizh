@@ -41,7 +41,16 @@ fn numbers(v: &str) -> Option<[u32; 3]> {
 }
 
 pub fn newer(theirs: &str, ours: &str) -> bool {
-    matches!((numbers(theirs), numbers(ours)), (Some(a), Some(b)) if a > b)
+    let (base, pre) = match ours.split_once('-') {
+        Some((base, suffix))
+            if suffix.strip_prefix("preview.").or_else(|| suffix.strip_prefix("rc.")).is_some_and(|s| s.parse::<u32>().is_ok()) =>
+        {
+            (base, true)
+        }
+        Some(_) => return false,
+        None => (ours, false),
+    };
+    matches!((numbers(theirs),numbers(base)),(Some(a),Some(b)) if a>b || (pre && a==b))
 }
 
 /// Разбирает ответ GitHub. Файл берём только из того же хранилища и только с отпечатком.
@@ -167,6 +176,23 @@ pub fn changes() -> Vec<(&'static str, Vec<&'static str>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rc_audit_preview_upgrade() {
+        let url = "https://github.com/a/b/releases/download/v5.0.0/Strizh-Setup-5.0.0.exe";
+        let sha = format!("sha256:{}", "a".repeat(64));
+        let mut release: serde_json::Value = serde_json::from_slice(&answer("v5.0.0", url, &sha)).unwrap();
+        let missing = release.to_string();
+        assert!(parse(missing.as_bytes(), "a/b", "5.0.0-preview.11").unwrap().is_none());
+        release["assets"][1]["name"] = "Strizh-Setup-5.0.0.exe".into();
+        let valid = release.to_string();
+        for ours in ["4.7.0", "5.0.0-preview.11", "5.0.0-rc.1"] {
+            assert!(parse(valid.as_bytes(), "a/b", ours).unwrap().is_some());
+        }
+        assert!(parse(valid.as_bytes(), "a/b", "5.0.0").unwrap().is_none());
+        release["prerelease"] = true.into();
+        assert!(parse(release.to_string().as_bytes(), "a/b", "5.0.0-preview.11").unwrap().is_none());
+    }
+
     use super::*;
 
     fn answer(tag: &str, url: &str, digest: &str) -> Vec<u8> {

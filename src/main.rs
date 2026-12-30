@@ -30,6 +30,7 @@ mod palette;
 mod pdf;
 mod platform;
 mod resume;
+mod safety;
 mod search;
 mod shellmenu;
 mod space;

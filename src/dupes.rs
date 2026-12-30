@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Copy {
+    pub stamp: crate::safety::Stamp,
+    pub protected: bool,
     pub path: PathBuf,
     pub modified: Option<SystemTime>,
 }
@@ -22,7 +24,19 @@ pub struct Group {
     pub files: Vec<Copy>,
 }
 
+impl Copy {
+    pub fn fresh(&self) -> bool {
+        crate::safety::stamp(&self.path).as_ref() == Some(&self.stamp)
+            && self.path.symlink_metadata().is_ok_and(|m| m.is_file())
+            && !crate::cleanup::insights::synced(&self.path)
+    }
+}
+
 impl Group {
+    pub fn automatic(&self) -> impl Iterator<Item = &Copy> {
+        self.files.iter().skip(1).filter(|f| !f.protected)
+    }
+
     /// Сколько места освободится, если оставить один файл.
     pub fn waste(&self) -> u64 {
         self.size * (self.files.len() as u64 - 1)
@@ -98,13 +112,20 @@ pub fn find(root: &Path, min: u64, hidden: bool, skip: &[PathBuf], pr: &Progress
     if crate::cleanup::insights::synced(root) {
         return Vec::new();
     }
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), root.ancestors().any(crate::cleanup::library))];
+    while let Some((d, parent_protected)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Vec::new();
         }
         // Ошибки чтения и ссылки пропускаем: по ссылке нашёлся бы тот же самый файл.
-        for e in crate::fs_model::read_dir_entries(&d).unwrap_or_default() {
+        let entries = crate::fs_model::read_dir_entries(&d).unwrap_or_default();
+        let protected = parent_protected
+            || crate::cleanup::library(&d)
+            || entries.iter().any(|e| {
+                matches!(e.ext.as_str(), "exe" | "acf")
+                    || matches!(e.name_lc.as_str(), "steam_api64.dll" | "unityplayer.dll" | ".egstore" | "gameinfo.txt")
+            });
+        for e in entries {
             // Файлы только в облаке тоже: сравнение начало бы их скачивать.
             if e.is_link || e.cloud || (e.hidden && !hidden) {
                 continue;
@@ -113,12 +134,16 @@ pub fn find(root: &Path, min: u64, hidden: bool, skip: &[PathBuf], pr: &Progress
                 // Корзина и служебные папки Windows — не место для уборки.
                 let service = matches!(e.name_lc.as_str(), "$recycle.bin" | "system volume information");
                 if !service && !crate::cleanup::insights::synced(&e.path) && !skip.contains(&e.path) {
-                    stack.push(e.path);
+                    stack.push((e.path, protected));
                 }
             } else {
                 pr.seen.fetch_add(1, Ordering::Relaxed);
-                if e.size >= min.max(1) {
-                    by_size.entry(e.size).or_default().push(Copy { path: e.path, modified: e.modified });
+                if e.size >= min.max(1)
+                    && let Some(stamp) = crate::safety::stamp(&e.path)
+                    && stamp.size == e.size
+                    && Some(stamp.modified) == e.modified
+                {
+                    by_size.entry(e.size).or_default().push(Copy { stamp, protected, path: e.path, modified: e.modified });
                 }
             }
         }
@@ -149,6 +174,28 @@ pub fn find(root: &Path, min: u64, hidden: bool, skip: &[PathBuf], pr: &Progress
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preview11_keeper_and_selection() {
+        for n in 0..3 {
+            let t = tempfile::tempdir().unwrap();
+            for d in ["Games/One", "Games/Two"] {
+                std::fs::create_dir_all(t.path().join(d)).unwrap();
+                std::fs::write(t.path().join(d).join("data.bin"), b"abc").unwrap();
+            }
+            let g = find(t.path(), 0, true, &[], &Progress::default(), &AtomicBool::new(false));
+            assert_eq!(g[0].automatic().count(), 0);
+            let f = &g[0].files;
+            let plan = crate::cleanup::Plan::Duplicates(vec![(f[0].clone(), f[1].clone())]);
+            assert!(plan.validate().is_ok());
+            if n == 2 {
+                std::fs::rename(&f[1].path, t.path().join("moved")).unwrap();
+            } else {
+                std::fs::write(&f[n].path, b"xyz").unwrap();
+            }
+            assert!(plan.validate().is_err());
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -136,7 +136,7 @@ impl App {
                     }
                 }
                 crate::cleanup::Outcome::Trash(paths) => {
-                    actions.push(Action::Delete { paths, permanent: false });
+                    actions.push(Action::Reviewed(crate::cleanup::Plan::Files(paths)));
                     return true;
                 }
                 _ => {}
@@ -405,7 +405,7 @@ impl App {
             }
         });
         ui.add_space(8.0);
-        let note = "Копии внутри папок игр и программ могут быть им нужны — такие лучше не трогать.";
+        let note = "Автовыбор пропускает распознанные игры и программы. Перед удалением копии сверяются заново.";
         ui.label(RichText::new(note).size(12.0).color(pal.text_faint));
         ui.add_space(8.0);
         let waste: u64 = groups.iter().map(Group::waste).sum();
@@ -418,18 +418,29 @@ impl App {
                 .on_hover_text("В каждой группе останется самый старый файл")
                 .clicked()
             {
-                *marked = groups.iter().flat_map(|g| g.files.iter().skip(1)).map(|f| f.path.clone()).collect();
+                *marked = groups.iter().flat_map(|g| g.automatic()).map(|f| f.path.clone()).collect();
             }
             if !marked.is_empty() && text_button(ui, &pal, None, "Снять отметки", false, false).clicked() {
                 marked.clear();
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if chosen.is_empty() {
-                    ui.label(RichText::new(format!("Можно освободить {}", format_size(waste))).size(13.0).color(pal.text_dim));
+                    ui.label(RichText::new(format!("Объём повторов до {}", format_size(waste))).size(13.0).color(pal.text_dim));
                 } else {
                     let l = format!("В корзину: {} · {}", chosen.len(), format_size(bytes));
                     if text_button(ui, &pal, Some(glyph::DELETE), &l, false, true).clicked() {
-                        actions.push(Action::Delete { paths: chosen, permanent: false });
+                        let mut pairs = Vec::new();
+                        for g in groups.iter() {
+                            if let Some(keep) = g.files.iter().find(|f| !marked.contains(&f.path)) {
+                                pairs.extend(g.files.iter().filter(|f| marked.contains(&f.path)).map(|f| (f.clone(), keep.clone())));
+                            }
+                        }
+                        if pairs.len() == chosen.len() {
+                            actions.push(Action::Reviewed(crate::cleanup::Plan::Duplicates(pairs)));
+                            marked.clear();
+                        } else {
+                            actions.push(Action::Say("В каждой группе должна остаться копия. Обновите список".into()));
+                        }
                     }
                 }
             });
@@ -465,7 +476,10 @@ impl App {
                 actions.push(Action::Say("Хотя бы один файл из группы должен остаться".into()));
             }
         }
-        let when = file.modified.map(format_time).unwrap_or_default();
+        let mut when = file.modified.map(format_time).unwrap_or_default();
+        if file.protected {
+            when = "Игра или программа · вручную".into();
+        }
         let s = p.text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, when, FontId::proportional(12.5), pal.text_faint);
         let gl = elided(p, &file.path.display().to_string(), FontId::proportional(13.0), pal.text, s.left() - b.right() - 26.0);
         p.galley(pos2(b.right() + 12.0, r.center().y - gl.size().y / 2.0), gl, pal.text);

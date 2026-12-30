@@ -121,7 +121,7 @@ impl Center {
             findings.iter().flat_map(|f| std::iter::once(f.path.as_path()).chain(f.other.as_deref())).collect();
         let mut ranked: Vec<_> = pr.candidates.0.lock().unwrap().iter().cloned().collect();
         ranked.sort();
-        for std::cmp::Reverse((size, path, modified)) in ranked {
+        for std::cmp::Reverse((size, path, modified, stamp)) in ranked {
             if path.ancestors().any(|p| protected.contains(p)) || path.ancestors().skip(1).any(|p| matches!(folder_group(p), Some(5..=9))) {
                 continue;
             }
@@ -131,7 +131,7 @@ impl Center {
                 continue;
             }
             let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-            section.rows.items.push(Item { path, size, modified, ext, checked: false, note: None });
+            section.rows.items.push(Item { stamp, path, size, modified, ext, checked: false, note: None });
             section.size += size;
         }
         let mut stack = vec![(root.to_owned(), tree)];
@@ -216,7 +216,7 @@ impl Center {
         let size = rows.summary.iter().map(|r| r.size).sum();
         self.sections[10] = Section { rows, size };
     }
-    fn checked_paths(&self) -> Option<Vec<PathBuf>> {
+    fn checked_paths(&self) -> Option<Selection> {
         let mut paths = Vec::new();
         for section in &self.sections {
             if section.rows.items.iter().any(|i| i.checked) {
@@ -431,9 +431,15 @@ impl Center {
                         }
                         self.error = "Показан снимок до операции. Пересчитайте диск для обновления.".into();
                         actions.push(Action::HideTool);
-                        actions.push(Action::Delete { paths, permanent: false });
+                        actions.push(Action::Reviewed(Plan::Files(paths)));
                     } else {
-                        self.error = "Один из файлов изменён или недоступен. Ничего не отправлено. Пересчитайте диск.".into();
+                        let mut stale = None;
+                        for s in &mut self.sections {
+                            stale = stale.or(s.rows.clear_stale());
+                        }
+                        self.error = stale
+                            .map(|p| format!("«{}» изменён или недоступен. Ничего не отправлено. Пересчитайте диск.", p.display()))
+                            .unwrap_or_else(|| "Проверьте выбор".into());
                     }
                 }
             });
@@ -456,7 +462,7 @@ impl Center {
                     }
                     review.message = "Список отражает момент сканирования. После операции пересчитайте диск.".into();
                     actions.push(Action::HideTool);
-                    actions.push(Action::Delete { paths, permanent: false });
+                    actions.push(Action::Reviewed(Plan::Files(paths)));
                 }
                 Outcome::Stay => {}
             }

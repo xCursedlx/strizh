@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ops::{TransferKind, remove_any};
+use crate::ops::TransferKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Head {
@@ -155,34 +155,12 @@ impl Lost {
         self.head.items.len() - self.done.len()
     }
 
-    /// Продолжать не нужно: убираем недописанный файл и временные копии. Готовое остаётся.
+    /// Forget the journal only. A path is not proof of ownership.
     pub fn discard(self) {
-        for (i, to) in &self.begun {
-            let Some((src, target, _)) = self.head.items.get(*i).filter(|_| !self.done.contains(i)) else { continue };
-            if to != target && to.file_name().is_some_and(|n| n.to_string_lossy().starts_with("~strizh-")) {
-                let _ = remove_any(to);
-            } else if let Some(p) = &self.last
-                && let Ok(rel) = p.strip_prefix(to)
-            {
-                let from = if rel.as_os_str().is_empty() { src.clone() } else { src.join(rel) };
-                if !same(&from, p) {
-                    let _ = remove_any(p);
-                }
-            }
-        }
         drop(self.into_trail());
     }
 }
 
-/// Файл скопирован целиком: у него те же размер и дата. На FAT дата хранится с точностью до двух секунд.
-pub fn same(src: &Path, dst: &Path) -> bool {
-    let (Ok(a), Ok(b)) = (fs::metadata(src), fs::metadata(dst)) else { return false };
-    let near =
-        |x: std::time::SystemTime, y: std::time::SystemTime| x.duration_since(y).unwrap_or_else(|e| e.duration()).as_millis() <= 2000;
-    a.is_file() && b.is_file() && a.len() == b.len() && matches!((a.modified(), b.modified()), (Ok(x), Ok(y)) if near(x, y))
-}
-
-/// Прерванные переносы, которые никто не продолжает.
 pub fn lost() -> Vec<Lost> {
     let files = fs::read_dir(dir()).into_iter().flatten().flatten().map(|e| e.path());
     files.filter(|p| p.extension().is_some_and(|x| x == "copy")).filter_map(Lost::open).collect()
@@ -190,6 +168,38 @@ pub fn lost() -> Vec<Lost> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rc_audit_resume_different_bytes() {
+        let t = tempfile::tempdir().unwrap();
+        let l = broken(t.path(), TransferKind::Move);
+        let src = l.head.items[0].0.join("a");
+        let dst = l.head.items[0].1.join("a");
+        write(&dst, "zzzzzzzzzz");
+        assert_ne!(fs::read(&src).unwrap(), fs::read(&dst).unwrap());
+        let r = ops::resume(l, &prog(), &AtomicBool::new(false)).unwrap();
+        println!("failed={} source_exists={} dest={}", r.failed.len(), src.exists(), fs::read_to_string(&dst).unwrap());
+        assert!(src.exists() && !r.failed.is_empty());
+        assert_eq!(fs::read(&dst).unwrap(), b"zzzzzzzzzz");
+    }
+    #[test]
+    fn rc_audit_discard_replaced_partial() {
+        let t = tempfile::tempdir().unwrap();
+        let l = broken(t.path(), TransferKind::Copy);
+        let dst = l.head.items[0].1.join("b");
+        write(&dst, "new independent data");
+        l.discard();
+        assert_eq!(fs::read_to_string(dst).ok().as_deref(), Some("new independent data"));
+    }
+    #[test]
+    fn rc_audit_resume_replaced_partial() {
+        let t = tempfile::tempdir().unwrap();
+        let l = broken(t.path(), TransferKind::Copy);
+        let dst = l.head.items[0].1.join("b");
+        write(&dst, "new independent data");
+        ops::resume(l, &prog(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(fs::read_to_string(dst).ok().as_deref(), Some("new independent data"));
+    }
+
     use super::*;
     use crate::ops::{self, Policy, Progress};
     use std::sync::atomic::AtomicBool;
@@ -213,6 +223,9 @@ mod tests {
 
     /// Папка из трёх файлов, оборванная на втором.
     fn broken(t: &Path, kind: TransferKind) -> Lost {
+        broken_fixture(t, kind, true)
+    }
+    fn broken_fixture(t: &Path, kind: TransferKind, legacy: bool) -> Lost {
         for n in ["a", "b", "c"] {
             write(&t.join("src/дело").join(n), &n.repeat(10));
         }
@@ -221,12 +234,13 @@ mod tests {
         fs::create_dir_all(dest.join("дело")).unwrap();
         fs::copy(t.join("src/дело/a"), dest.join("дело/a")).unwrap();
         write(&dest.join("дело/a"), &"a".repeat(10));
-        fs::write(dest.join("дело/b"), "bb").unwrap();
+        let partial = dest.join(if legacy { "дело/b" } else { "дело/~strizh-recovery.tmp" });
+        fs::write(&partial, "bb").unwrap();
         let items = ["дело", "один.txt"].map(|n| (t.join("src").join(n), dest.join(n), false)).to_vec();
         let mut j = Trail::start(Head { kind, dest: dest.clone(), items, merged: vec![], files: 4, bytes: 34 }).unwrap();
         j.begin(0, &dest.join("дело"));
         j.writing(&dest.join("дело/a"));
-        j.writing(&dest.join("дело/b"));
+        j.writing(&partial);
         assert!(lost().is_empty(), "пока перенос идёт, предлагать нечего");
         j.abandon();
         let mut v = lost();
@@ -238,7 +252,7 @@ mod tests {
     fn continues_where_it_stopped() {
         for kind in [TransferKind::Copy, TransferKind::Move] {
             let t = tempfile::tempdir().unwrap();
-            let l = broken(t.path(), kind);
+            let l = broken_fixture(t.path(), kind, false);
             assert_eq!(l.left(), 2);
             let p = prog();
             let r = ops::resume(l, &p, &AtomicBool::new(false)).unwrap();
@@ -266,19 +280,19 @@ mod tests {
     }
 
     #[test]
-    fn missing_disk_keeps_the_diary_and_refusal_cleans_up() {
+    fn missing_disk_keeps_the_diary_and_refusal_preserves_partial() {
         let t = tempfile::tempdir().unwrap();
         let l = broken(t.path(), TransferKind::Copy);
         fs::rename(t.path().join("dst"), t.path().join("нет")).unwrap();
         assert!(ops::resume(l, &prog(), &AtomicBool::new(false)).is_err());
         fs::rename(t.path().join("нет"), t.path().join("dst")).unwrap();
         lost().pop().unwrap().discard();
-        assert!(t.path().join("dst/дело/a").exists() && !t.path().join("dst/дело/b").exists());
+        assert!(t.path().join("dst/дело/a").exists() && fs::read(t.path().join("dst/дело/b")).unwrap() == b"bb");
         assert!(lost().is_empty());
     }
 
     #[test]
-    fn replacement_is_finished_too() {
+    fn replacement_requires_fresh_confirmation() {
         let t = tempfile::tempdir().unwrap();
         let (src, dst) = (t.path().join("s/ф.txt"), t.path().join("d/ф.txt"));
         write(&src, "новый файл");
@@ -298,9 +312,10 @@ mod tests {
         j.writing(&tmp);
         j.abandon();
         let r = ops::resume(lost().pop().unwrap(), &prog(), &AtomicBool::new(false)).unwrap();
-        assert!(r.failed.is_empty(), "{:?}", r.failed);
-        assert_eq!(fs::read_to_string(&dst).unwrap(), "новый файл");
-        assert!(!tmp.exists());
+        assert!(!r.failed.is_empty());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "старый");
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "нов");
+        assert_eq!(fs::read_to_string(t.path().join("s/ф.txt")).unwrap(), "новый файл");
     }
 
     #[test]
