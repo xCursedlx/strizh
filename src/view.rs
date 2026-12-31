@@ -956,6 +956,15 @@ impl App {
             .frame(Frame::NONE.fill(veil(pal.chrome, under_all)).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 0 }))
             .show(ui, |ui| self.tab_strip(ui, &mut actions));
 
+        if self.tool.as_ref().is_some_and(|t| t.center) {
+            if actions.iter().any(|a|matches!(a,Action::SwitchTab(_)|Action::NewTab|Action::OpenInNewTab(_))) {actions.insert(0,Action::HideTool);}
+            egui::CentralPanel::default().frame(Frame::NONE.fill(pal.content).inner_margin(12)).show(ui,|ui|{
+                self.cleanup_tab(ui,&mut actions);
+            });
+            for a in actions {self.apply(a,&ctx);}
+            return;
+        }
+
         Panel::top("nav")
             .show_separator_line(false)
             .frame(Frame::NONE.fill(veil(pal.window, under_all)).inner_margin(Margin {
@@ -1157,6 +1166,11 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            let cleaning=self.tool.as_ref().is_some_and(|t|t.center);
+            if cleaning||self.tool.is_none()&&self.parked_maps.iter().any(|t|t.center){
+                if ui.selectable_label(cleaning,RichText::new("Очистка").strong()).on_hover_text("Центр освобождения места").clicked()&&!cleaning
+                    &&let Some(t)=self.parked_maps.iter().rev().find(|t|t.center){actions.push(Action::Center(t.root.clone()));}
+            }
             let n = self.tabs.len();
             let nav = pal.interface.navigation();
             let avail = (ui.available_width() - nav.height - 8.).max(1.);
@@ -1188,7 +1202,7 @@ impl App {
                         if w < 30.0 {
                             continue;
                         }
-                        let active = i == self.active;
+                        let active = !cleaning && i == self.active;
                         let resp = resp.say_on(Wt::Tab, active, format!("Вкладка {}", self.tab_title(t)));
                         if resp.has_focus() && ui.input_mut(|x| x.consume_key(egui::Modifiers::NONE, Key::Delete)) {
                             actions.push(Action::CloseTab(i));

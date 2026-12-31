@@ -810,6 +810,7 @@ pub enum Action {
     EmptyBin,
     Center(PathBuf),
     SpaceMap(PathBuf),
+    FreshCenter(PathBuf),
     FindDuplicates {
         root: PathBuf,
         min: u64,
@@ -1268,7 +1269,7 @@ pub struct App {
     /// Отменённое, что можно повторить: действие, последнее на тот момент действие, как повторить.
     redo: Vec<(u64, u64, UndoOp)>,
     pub tool: Option<Tool>,
-    parked_maps: Vec<Tool>,
+    pub(crate) parked_maps: Vec<Tool>,
     pub tool_serial: u64,
     pub shelf_open: bool,
     shelf_drop: bool,
@@ -3643,6 +3644,7 @@ impl App {
             let text = ctx.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| r.text.clone());
             self.apply(Action::CommitRenameWith { text, next: 0, keep: false }, ctx);
         }
+        let fresh_center = matches!(&action, Action::FreshCenter(_));
         match action {
             Action::Navigate(p) => self.navigate(p, true),
             Action::NavigateUp => self.go_up(),
@@ -4020,20 +4022,29 @@ impl App {
                     self.toast("Выберите локальный диск", true);
                     return;
                 }
-                self.apply(Action::SpaceMap(root), ctx);
-                if let Some(t) = &mut self.tool {
-                    t.center = true;
+                if !self.parked_maps.iter().any(|t|t.root==root) {
+                    let prior=crate::cleanup::history::load(&root);
+                    if !prior.is_empty() {
+                        if self.parked_maps.len()>=3 {self.toast("Завершите один из скрытых разборов",true);return;}
+                        let pr=Arc::new(crate::space::Progress::default());
+                        *pr.previous.lock().unwrap()=prior.into_iter().next();
+                        self.open_tool(root, ToolKind::Map{pr,node:None,trail:Vec::new()});
+                        if let Some(t)=&mut self.tool{t.center=true;}
+                        return;
+                    }
                 }
+                self.apply(Action::FreshCenter(root),ctx);
             }
-            Action::SpaceMap(root) => {
+            Action::FreshCenter(root) | Action::SpaceMap(root) => {
                 if let Some(i) = self.parked_maps.iter().position(|t| t.root == root) {
                     let mut t = self.parked_maps.remove(i);
+                    t.center |= fresh_center;
                     t.opened = Instant::now();
                     self.tool = Some(t);
                     return;
                 }
                 // Reuse a completed ancestor scan without cloning the tree.
-                if let Some((i, parts)) = self
+                if !fresh_center && let Some((i, parts)) = self
                     .parked_maps
                     .iter()
                     .enumerate()
@@ -4064,6 +4075,7 @@ impl App {
                 }
                 let pr = Arc::new(crate::space::Progress::default());
                 let t = self.open_tool(root.clone(), ToolKind::Map { pr: pr.clone(), node: None, trail: Vec::new() });
+                if let Some(t) = &mut self.tool { t.center = fresh_center; }
                 let (tx, wake) = (self.tx.clone(), self.wake.clone());
                 std::thread::spawn(move || {
                     let node = crate::space::scan(&root, &pr, &t.1);

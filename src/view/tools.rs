@@ -34,6 +34,36 @@ fn checkbox(ui: &Ui, pal: &Palette, r: Rect, on: bool, hot: bool) {
 }
 
 impl App {
+    pub(super) fn cleanup_tab(&mut self,ui:&mut Ui,actions:&mut Vec<Action>){
+        let Some(t)=self.tool.as_mut()else{return};
+        let ToolKind::Map{pr,node,..}=&t.kind else{return};
+        let last=pr.previous.lock().unwrap();
+        ui.horizontal_wrapped(|ui|{
+            ui.heading("Центр освобождения места");
+            ui.label(short_mid(&t.root.display().to_string(),45)).on_hover_text(t.root.display().to_string());
+            if ui.button("Скрыть").clicked(){actions.push(Action::HideTool);}
+            if last.is_none()&&ui.button("Карта").clicked(){t.center=false;}
+            if ui.button("Завершить").on_hover_text("Сбросить выбор и закрыть доступ помощника").clicked(){actions.push(Action::CloseTool);}
+        });
+        if ui.input_mut(|x|x.consume_key(egui::Modifiers::NONE,egui::Key::Escape)){actions.push(Action::HideTool);}
+        ui.separator();
+        if let Some(summary)=last.as_ref(){
+            ui.heading(format!("Последний снимок · {}",summary.when));
+            ui.label(format!("{} · файлов {} · пропущено {}",crate::fs_model::format_size(summary.bytes),summary.files,summary.skipped));
+            ui.label("Полный обход не запускался. Для актуальных данных и выбора файлов обновите разбор.");
+            if ui.button("Сканировать заново").clicked(){actions.push(Action::CloseTool);actions.push(Action::FreshCenter(t.root.clone()));}
+            ScrollArea::vertical().show(ui,|ui|{for(p,size,_)in summary.entries.iter().take(100){
+                ui.horizontal_wrapped(|ui|{ui.strong(crate::fs_model::format_size(*size));ui.label(p.display().to_string());});
+            }});
+        }else if let Some(n)=node&&let Some(c)=pr.center.lock().unwrap().as_mut(){
+            c.workspace(ui,n,actions);
+        }else{
+            ui.spinner();
+            ui.label(format!("Анализ · {} файлов · {}",pr.files.load(Ordering::Relaxed),crate::fs_model::format_size(pr.bytes.load(Ordering::Relaxed))));
+            ui.ctx().request_repaint_after(Duration::from_millis(300));
+        }
+    }
+
     pub(super) fn tool_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some(mut t) = self.tool.take() else { return };
         let pal = self.pal;

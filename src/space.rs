@@ -21,6 +21,7 @@ pub struct Node {
 
 #[derive(Default)]
 pub struct Progress {
+    pub previous: Mutex<Option<crate::cleanup::history::Snapshot>>,
     pub center: Mutex<Option<crate::cleanup::center::Center>>,
     pub skipped: AtomicUsize,
     pub candidates: crate::cleanup::Candidates,

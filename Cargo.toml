@@ -1,12 +1,13 @@
 [package]
 name = "strizh"
-version = "5.0.0"
+version = "5.1.0-preview.1"
 edition = "2024"
 description = "Стриж — быстрый проводник для Windows 11"
 authors = ["Strizh"]
 license = "MIT"
 
 [dependencies]
+getrandom = "0.4"
 smol_str = { version = "0.3.7", default-features = false }
 eframe = { version = "0.38", default-features = false, features = ["glow", "wgpu", "default_fonts", "persistence", "clipboard", "accesskit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }

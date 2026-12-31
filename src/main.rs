@@ -145,6 +145,7 @@ pub const NEW_WINDOW: &str = "--new-window";
 
 fn main() {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if advisor::run(&raw) { return; }
     #[cfg(windows)]
     if raw.len() == 1 && raw[0] == "--restore-shell-bindings" {
         if associations::apply(false, true).is_err() {
@@ -303,3 +304,4 @@ mod tests {
 }
 
 mod cleanup;
+mod advisor;

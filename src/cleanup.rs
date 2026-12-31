@@ -7,6 +7,7 @@ use std::{
 };
 
 pub mod center;
+pub mod history;
 pub mod insights;
 
 pub type Selection = Vec<(PathBuf, crate::safety::Stamp)>;
@@ -50,6 +51,7 @@ impl Plan {
                 }
             }
         }
+        history::guard(paths.iter().map(|p|p.as_path()))?;
         if paths.is_empty() || paths.iter().any(|p| !crate::platform::has_bin(p)) {
             return Err("Нет выбора или Корзина недоступна".into());
         }
@@ -390,6 +392,7 @@ impl Review {
             .items
             .iter()
             .enumerate()
+            .take(60)
             .map(|(i, f)| {
                 let mut row = serde_json::json!({"id":i+1,"ext":f.ext,"bytes":f.size});
                 if self.category.is_some() {
@@ -444,8 +447,8 @@ impl Review {
             self.question.clear();
         }
         for i in &mut self.items {
-            i.checked = false;
             if self.category.is_none() {
+                i.checked = false;
                 i.note = None;
             }
         }
@@ -540,7 +543,7 @@ impl Review {
                 }
                 ui.checkbox(&mut self.names, "Добавить имена в запрос · могут содержать личные данные");
                 ui.small(
-                    "Вопрос копируется целиком. Продолжайте в том же чате. Ответ JSON меняет только пояснения и сбрасывает выбор файлов.",
+                    "Вопрос копируется целиком. Продолжайте в том же чате. Ответ JSON меняет только пояснения. В запрос попадут первые 60 строк.",
                 );
             } else if overview {
                 ui.label("Размеры с подпапками. Галочки выбирают строки для чата. Программы и игры удаляйте через лаунчер или настройки Windows.");

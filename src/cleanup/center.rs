@@ -1,4 +1,5 @@
 use super::*;
+mod desk;
 use crate::{app::Action, space::Progress};
 use egui::{RichText, ScrollArea};
 
@@ -35,6 +36,7 @@ struct Section {
 }
 
 pub struct Center {
+    desk: desk::Desk,
     sections: Vec<Section>,
     findings: Vec<insights::Finding>,
     jobs: std::collections::HashMap<usize, insights::Running>,
@@ -127,7 +129,7 @@ impl Center {
             }
             let group = file_group(&path);
             let section = &mut sections[group];
-            if section.rows.items.len() >= 60 || path.parent().is_none_or(|p| p.parent().is_none()) {
+            if section.rows.items.len() >= 1024 || path.parent().is_none_or(|p| p.parent().is_none()) {
                 continue;
             }
             let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
@@ -180,7 +182,10 @@ impl Center {
             section.rows.summary.truncate(60);
             section.size += section.rows.summary.iter().map(|r| r.size).sum::<u64>();
         }
+        let skipped = pr.skipped.load(std::sync::atomic::Ordering::Relaxed);
+        let desk=desk::Desk::build(root,tree,&sections,&findings,skipped);
         Self {
+            desk,
             sections,
             active: None,
             root: root.to_owned(),
@@ -289,7 +294,7 @@ impl Center {
                 }
                 if ui.button("Начать заново").clicked() {
                     actions.push(Action::CloseTool);
-                    actions.push(Action::Center(self.root.clone()));
+                    actions.push(Action::FreshCenter(self.root.clone()));
                 }
             });
         }
@@ -476,7 +481,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn sample() -> (tempfile::TempDir, Center) {
+    pub(super) fn sample() -> (tempfile::TempDir, Center) {
         let t = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         for f in [
             "Users/Q/Downloads/a.zip",
@@ -543,7 +548,7 @@ mod tests {
         assert!(r.prompt().contains("Что сохранить?") && r.prompt().contains("Раунд 2"));
         r.input = reply(&r.session, 2);
         r.import().unwrap();
-        assert!(r.items.iter().all(|i| i.note.is_some() && !i.checked));
+        assert!(r.items.iter().enumerate().all(|(i,row)| row.note.is_some() && row.checked == (i==0)));
         assert_eq!(r.history.len(), 2);
         r.names = true;
         assert!(r.prompt().contains("b.zip") && !r.prompt().contains("Data"));
