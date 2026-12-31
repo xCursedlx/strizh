@@ -16,7 +16,7 @@ pub struct Snapshot {
 pub fn base() -> Option<PathBuf> {
     #[cfg(test)]
     {
-        return None;
+        return std::env::var_os("STRIZH_RULES_TEST").map(PathBuf::from);
     }
     #[cfg(not(test))]
     dirs::data_local_dir().map(|p| p.join("Strizh").join("space-v1"))
@@ -102,6 +102,13 @@ pub fn forget(root: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+pub fn revision() -> io::Result<Option<crate::safety::Stamp>> {
+    let Some(p) = base().map(|b| b.join("protected.json")) else { return Ok(None) };
+    if !p.try_exists()? {
+        return Ok(None);
+    }
+    crate::safety::stamp(&p).map(Some).ok_or(io::ErrorKind::PermissionDenied.into())
+}
 pub fn protected() -> Result<Vec<PathBuf>, String> {
     let Some(p) = base().map(|b| b.join("protected.json")) else { return Ok(vec![]) };
     if matches!(p.try_exists(), Ok(false)) {
@@ -123,7 +130,24 @@ pub fn guard<'a>(paths: impl Iterator<Item = &'a Path>) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn set_rules(rules: &[PathBuf]) -> io::Result<()> {
+pub fn update_rule(path: &Path, on: bool) -> io::Result<Vec<PathBuf>> {
+    let _lock = if let Some(b) = base() {
+        std::fs::create_dir_all(&b)?;
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(b.join("rules.lock"))?;
+        f.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        Some(f)
+    } else {
+        None
+    };
+    let mut list = protected().map_err(io::Error::other)?;
+    list.retain(|p| p != path);
+    if on {
+        list.push(path.to_owned());
+    }
+    set_rules(&list)?;
+    Ok(list)
+}
+fn set_rules(rules: &[PathBuf]) -> io::Result<()> {
     if let Some(p) = base() {
         save(&p.join("protected.json"), &rules)?;
     }

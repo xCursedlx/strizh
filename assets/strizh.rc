@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Стриж"
             VALUE "FileDescription", "Стриж"
-            VALUE "FileVersion", "5.1.0 Preview 1"
+            VALUE "FileVersion", "5.1.0 RC1"
             VALUE "InternalName", "strizh"
             VALUE "OriginalFilename", "Strizh.exe"
             VALUE "ProductName", "Стриж"
-            VALUE "ProductVersion", "5.1.0 Preview 1"
+            VALUE "ProductVersion", "5.1.0 RC1"
             VALUE "LegalCopyright", "MIT License"
         END
     END

@@ -231,6 +231,7 @@ impl Center {
         (!paths.is_empty()).then_some(paths)
     }
     pub fn pause(&mut self) {
+        self.desk.pause_stage();
         self.plan = false;
         self.refresh = false;
         if let Some(i) = self.active {

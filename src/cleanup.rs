@@ -6,6 +6,7 @@ use std::{
     time::SystemTime,
 };
 
+mod batch;
 pub mod center;
 pub mod history;
 pub mod insights;
@@ -13,6 +14,7 @@ pub mod insights;
 pub type Selection = Vec<(PathBuf, crate::safety::Stamp)>;
 #[derive(Clone, Debug)]
 pub enum Plan {
+    Batch(batch::Batch),
     Files(Selection),
     Duplicates(Vec<(crate::dupes::Copy, crate::dupes::Copy)>),
 }
@@ -21,6 +23,7 @@ impl Plan {
         let mut paths = Vec::new();
         let changed = |p: &Path| format!("Проверка остановлена: «{}» изменён или недоступен. Повторите сканирование.", p.display());
         match self {
+            Self::Batch(b) => paths = b.validate()?,
             Self::Files(rows) => {
                 for (p, s) in rows {
                     if !fresh(p, s) {
@@ -51,7 +54,7 @@ impl Plan {
                 }
             }
         }
-        history::guard(paths.iter().map(|p|p.as_path()))?;
+        history::guard(paths.iter().map(|p| p.as_path()))?;
         if paths.is_empty() || paths.iter().any(|p| !crate::platform::has_bin(p)) {
             return Err("Нет выбора или Корзина недоступна".into());
         }
@@ -366,13 +369,14 @@ impl Review {
         prompt
     }
     fn base_prompt(&self) -> String {
+        let Ok(rules) = history::protected() else { return "Экспорт закрыт. Проверьте исключения.".into() };
         if !self.summary.is_empty() {
             let marked = self.summary.iter().any(|r| r.marked);
             let rows = self
                 .summary
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.marked || (!marked && self.shown(r)))
+                .filter(|(_, r)| !history::blocked(&r.path, &rules) && (r.marked || (!marked && self.shown(r))))
                 .take(60)
                 .map(|(i, r)| {
                     let mut row = serde_json::json!({"id":i+1,"kind":r.kind,"bytes":r.size,"files":r.files});
@@ -392,6 +396,7 @@ impl Review {
             .items
             .iter()
             .enumerate()
+            .filter(|(_, f)| !history::blocked(&f.path, &rules))
             .take(60)
             .map(|(i, f)| {
                 let mut row = serde_json::json!({"id":i+1,"ext":f.ext,"bytes":f.size});
@@ -475,8 +480,9 @@ impl Review {
     }
     fn selected(&self) -> Option<Selection> {
         let mut paths = Vec::new();
+        let rules = history::protected().ok()?;
         for i in self.items.iter().filter(|i| i.checked) {
-            if !fresh(&i.path, &i.stamp) {
+            if history::blocked(&i.path, &rules) || !fresh(&i.path, &i.stamp) {
                 return None;
             }
             paths.push((i.path.clone(), i.stamp.clone()));
@@ -660,6 +666,7 @@ impl Review {
         } else {
             egui::ScrollArea::vertical().max_height((h - 148.).max(90.))
         };
+        let rules = history::protected().ok();
         area.id_salt(("cleanup", self.confirm)).auto_shrink([false, true]).show(ui, |ui| {
             for (k, i) in self.items.iter_mut().enumerate() {
                 if !i.checked && (self.confirm || (!query.is_empty() && !i.path.to_string_lossy().to_lowercase().contains(&query))) {
@@ -669,7 +676,12 @@ impl Review {
                 if self.confirm {
                     ui.strong(title);
                 } else {
-                    ui.checkbox(&mut i.checked, egui::RichText::new(title).strong().size(15.));
+                    if rules.as_ref().is_none_or(|rules| history::blocked(&i.path, rules)) {
+                        i.checked = false;
+                        ui.label(format!("Исключено · {title}"));
+                    } else {
+                        ui.checkbox(&mut i.checked, egui::RichText::new(title).strong().size(15.));
+                    }
                 }
                 ui.label(i.path.display().to_string());
                 if self.category.is_some() && !self.confirm && ui.small_button("Уточнить риск в чате").clicked() {
