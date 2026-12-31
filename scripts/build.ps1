@@ -31,7 +31,7 @@ if ($nsis) {
     if ($LASTEXITCODE -ne 0) { throw "makensis завершился с ошибкой" }
     $versionLine = Select-String -Path installer/strizh.nsi -Pattern '^!define APP_VERSION "([^"]+)"'
     $version = $versionLine.Matches[0].Groups[1].Value
-    $setup = Get-Item "dist/Strizh-Setup-$version-RC1.exe"
+    $setup = Get-Item "dist/Strizh-Setup-$version.exe"
     if ($setup.VersionInfo.ProductName -cne "Стриж") { throw "Неверная кодировка установщика" }
     Get-ChildItem dist\Strizh-Setup-*.exe | ForEach-Object { Write-Host "Готово: $($_.FullName)" -ForegroundColor Green }
 } else {
